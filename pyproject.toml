@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wavenc"
+version = "0.2.0"
+description = "Experimental, NOT SECURE filename obfuscation using standing waves"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+plot = ["matplotlib"]
+tui = ["textual>=8", "matplotlib"]
+test = ["pytest"]
+
+[project.scripts]
+wavenc = "wavenc.cli:main"
+
+[tool.setuptools]
+packages = ["wavenc"]  # explicit: leaves out the reference script wavenc.py
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

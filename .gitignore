@@ -1,0 +1,14 @@
+# Local only
+README.md
+NOTES.md
+/wavenc.py
+
+# Generated
+__pycache__/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+.venv/
+venv/
+/*.png
