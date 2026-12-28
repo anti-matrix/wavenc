@@ -259,3 +259,38 @@ def test_tui_without_textual_says_what_to_install(monkeypatch, capsys):
     monkeypatch.delitem(sys.modules, "wavenc.tui", raising=False)
     assert run("tui") == 1
     assert "pip install" in capsys.readouterr().err
+
+
+# --- Texts longer than a file name can hold ---
+
+
+def test_enc_and_dec_accept_the_core_limit(capsys):
+    text = "relatório " + "x" * 161
+    assert len(text.encode()) == core.MAX_PLAINTEXT_BYTES
+    assert run("enc", text, KEY) == 0
+    token = capsys.readouterr().out.strip()
+    assert token == encrypt(text, KEY) and len(token) == 480
+    assert run("dec", token, KEY) == 0
+    assert capsys.readouterr().out.strip() == text
+    assert run("dec", token, "wrong") == 1
+    assert "cannot decode" in capsys.readouterr().err
+
+
+def test_enc_refuses_one_byte_more(capsys):
+    assert run("enc", "x" * 173, KEY) == 1
+    out, err = capsys.readouterr()
+    assert not out and "172 bytes" in err
+
+
+def test_hide_and_reveal_keep_the_file_name_limit():
+    with pytest.raises(files.WavencError, match="87 bytes"):
+        files.hidden_name("x" * 88, KEY, True, USER_SALT)
+    with pytest.raises(files.UnknownName):
+        files.revealed_name(encrypt("x" * 88, KEY), KEY, USER_SALT)
+
+
+def test_help_speaks_of_plaintext_for_enc_and_file_names_for_hide(capsys):
+    for command, word in (("enc", "plaintext"), ("hide", "file name")):
+        with pytest.raises(SystemExit):
+            run(command, "--help")
+        assert word in capsys.readouterr().out

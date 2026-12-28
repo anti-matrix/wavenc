@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as wavenc from "../src/index.js";
-import { extensionContext, samples, SHARED_SALT } from "../src/index.js";
-import { FINGERPRINT_BYTES, fingerprintOf, importMaster, masterKey, permutation, phases, toText } from "../src/core.js";
+import { extensionContext, MAX_PLAINTEXT_BYTES, samples, SHARED_SALT } from "../src/index.js";
+import { FINGERPRINT_BYTES, fingerprintOf, importMaster, masterKey, permutation, phases, sineTransform, toText, turn } from "../src/core.js";
 
 const VECTORS = JSON.parse(readFileSync(new URL("../../tests/vectors.json", import.meta.url)));
 const KEY = "chave123";
@@ -54,16 +54,50 @@ for (const [i, v] of VECTORS.entries()) {
   });
 }
 
-test("every length from 1 to 87 bytes makes the round trip", async () => {
-  for (let n = 1; n <= 87; n++) {
+test("every length from 1 to 172 bytes makes the round trip", async () => {
+  assert.equal(MAX_PLAINTEXT_BYTES, 172);
+  for (let n = 1; n <= MAX_PLAINTEXT_BYTES; n++) {
     const token = await encrypt("x".repeat(n), KEY);
-    assert.match(token, /^[A-Za-z0-9_-]{1,254}$/);
+    assert.match(token, /^[A-Za-z0-9_-]+$/);
+    assert.ok(token.length <= (n <= 87 ? 254 : 480)); // 87 bytes still make a file name
     assert.equal(await decrypt(token, KEY), "x".repeat(n));
   }
 });
 
+/** Amplitudes and phases that push point j as far down as possible: see worst_wave in test_core.py. */
+function worstWave(L, j) {
+  const s = Array.from({ length: L }, (_, i) => Math.sin(((i + 1) * Math.PI * j) / (L + 1)));
+  const amps = new Array(L).fill(-128);
+  if (L % 2 && s[L - 1] < 0) amps[L - 1] = 127;
+  const angles = Array.from({ length: L >> 1 }, (_, i) => {
+    const angle = Math.atan2(-s[2 * i + 1], -s[2 * i]) - Math.atan2(-128, -128);
+    return (Math.round((angle / (2 * Math.PI)) * 65536) + 65536) % 65536;
+  });
+  return { amps, angles };
+}
+
+test("the worst waves fit 16 bits and decode exactly, up to the maximum and no further", () => {
+  const most = MAX_PLAINTEXT_BYTES + FINGERPRINT_BYTES;
+  for (const L of [9, 10, 95, most - 1, most]) {
+    let highest = 0;
+    for (let j = 1; j <= L; j++) {
+      const { amps, angles } = worstWave(L, j);
+      for (const by of [angles, angles.map((p) => (p + 32768) % 65536)]) {
+        const stored = sineTransform(turn(amps, by, 1)).map((y) => Math.round(2 * y));
+        highest = Math.max(highest, ...stored.map(Math.abs));
+        const back = turn(sineTransform(Int16Array.from(stored, (q) => q)).map((a) => a / (L + 1)), by, -1);
+        assert.ok(back.every((a, i) => Math.abs(a - amps[i]) <= Math.SQRT2 / 4));
+      }
+    }
+    assert.ok(highest <= 32767);
+    if (L === most) assert.equal(highest, 32674);
+  }
+  const { amps, angles } = worstWave(most + 1, (most + 2) / 2);
+  assert.ok(Math.min(...sineTransform(turn(amps, angles, 1)).map((y) => Math.round(2 * y))) < -32768);
+});
+
 test("any one sample may be off by one", async () => {
-  for (const name of ["a", "ab", "relatório final.pdf", "x".repeat(87)]) {
+  for (const name of ["a", "ab", "relatório final.pdf", "x".repeat(87), "x".repeat(172)]) {
     const token = await encrypt(name, KEY);
     for (let i = 0; i < samples(token).length; i++) {
       for (const by of [1, -1]) assert.equal(await decrypt(nudged(token, [[i, by]]), KEY), name);
@@ -74,7 +108,7 @@ test("any one sample may be off by one", async () => {
 test("wrong keys, old tokens and text that is not a token are rejected", async () => {
   const token = await encrypt("ab", KEY);
   await rejects(token, "chave124");
-  for (const text of ["", "abcd", "abcde", "README12", "não", "holiday photo", "AAAA".repeat(64), "A".repeat(400000),
+  for (const text of ["", "abcd", "abcde", "README12", "não", "holiday photo", "A".repeat(483), "A".repeat(400000),
     "AJj-7P7Y__v-7ACA_p8AGgK3", "_7j_ywAzATr_WAAzAPgDnQFd",
     token + "=", token + "!", " " + token, token + "\n", token.slice(1), token.slice(0, -1), token.slice(3)]) {
     await rejects(text, KEY);
@@ -87,9 +121,9 @@ test("unused bits in the last character must be zero", async () => {
   await rejects(token.slice(0, -1) + last[last.indexOf(token.at(-1)) + 1], KEY);
 });
 
-test("names must be 1 to 87 bytes of valid text", async () => {
-  for (const name of ["", "x".repeat(88), "é".repeat(44)]) {
-    await assert.rejects(encrypt(name, KEY), /1 to 87 bytes/);
+test("texts must be 1 to 172 bytes of valid text", async () => {
+  for (const name of ["", "x".repeat(173), "é".repeat(87)]) {
+    await assert.rejects(encrypt(name, KEY), /1 to 172 bytes/);
   }
   // Half of an emoji: TextEncoder would silently replace it, and the name would come back different.
   await assert.rejects(encrypt("a\ud83c", KEY), /valid text/);

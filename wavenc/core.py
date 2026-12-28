@@ -1,17 +1,17 @@
-"""Standing-wave cipher. Experimental, NOT SECURE.
+"""Standing-wave cipher for short texts. Experimental, NOT SECURE.
 
 A string fixed at both ends vibrates as a sum of harmonics; harmonic n has the
 shape sin(n*pi*x/length) and is zero at both ends. Bytes become harmonic
 amplitudes, and the token is the string's shape sampled at L points:
 
-    harmonics 1..8   a fingerprint of the name, made with the key
-    harmonics 9..L   the bytes of the name, shifted and shuffled
+    harmonics 1..8   a fingerprint of the plaintext, made with the key
+    harmonics 9..L   the bytes of the plaintext, shifted and shuffled
 
 Neighbouring harmonics are then mixed in pairs by secret phase angles, so the
 wave alone does not show those bytes.
 
 The shifts, the shuffle and the phases come from the key AND the fingerprint, so every
-name gets its own. Same name + same key still gives the same token.
+plaintext gets its own. Same plaintext + same key still gives the same token.
 
 The key is first stretched with scrypt, which is slow on purpose, to make
 guessing it expensive.
@@ -25,22 +25,23 @@ import struct
 
 FINGERPRINT_BYTES = 8
 MIN_SALT_BYTES = 16
-# The salt of v0.4, the same for everyone: only for names made without a private one.
+# The salt of v0.4, the same for everyone: only for tokens made without a private one.
 # Too short to be a private salt, so the two can never be confused.
 SHARED_SALT = b"wavenc v0.4"
-MAX_BYTES = 87  # 87 + 8 = 95 samples -> 254-char token, under the 255-byte filename limit
+MAX_PLAINTEXT_BYTES = 172  # 172 + 8 = 180 samples, the most that always fit 16 bits: see encrypt()
+FILENAME_MAX_BYTES = 87  # 87 + 8 = 95 samples -> 254-char token, under the 255-byte filename limit
 
 
 def _check_salt(salt: bytes | None) -> None:
     if salt is None:
-        raise TypeError("salt is required: pass your own (16 or more random bytes), or SHARED_SALT for names made before 0.5.1")
+        raise TypeError("salt is required: pass your own (16 or more random bytes), or SHARED_SALT for tokens made before 0.5.1")
     if not isinstance(salt, bytes):
         raise TypeError("salt must be bytes")
     if len(salt) < MIN_SALT_BYTES and salt != SHARED_SALT:
-        raise ValueError(f"salt must be at least {MIN_SALT_BYTES} bytes, or SHARED_SALT for names made before 0.5.1")
+        raise ValueError(f"salt must be at least {MIN_SALT_BYTES} bytes, or SHARED_SALT for tokens made before 0.5.1")
 
 
-@functools.lru_cache(maxsize=8)  # slow once per key and salt, not once per name
+@functools.lru_cache(maxsize=8)  # slow once per key and salt, not once per text
 def master_key(key: str, salt: bytes) -> bytes:
     """Turn the typed key into 32 bytes. Costs about 0.15 s and 32 MB per key tried.
 
@@ -55,16 +56,16 @@ def master_key(key: str, salt: bytes) -> bytes:
 # Every keyed value is HMAC-SHA256(master, purpose + b"|" + data). Exact bytes, for
 # ports to other languages (tests/vectors.json has the intermediate values):
 #
-#   fingerprint         b"name|"    + the name in UTF-8                 first 8 bytes
-#     with a context    b"context|" + its length as 1 byte + context + the name
+#   fingerprint         b"name|"    + the plaintext in UTF-8            first 8 bytes
+#     with a context    b"context|" + its length as 1 byte + context + the plaintext
 #   keystream block k   b"stream|"  + fingerprint + k as 1 byte         blocks joined, first n bytes
 #   shuffle rank i      b"shuffle|" + fingerprint + i as 2 bytes, big-endian
 #   fingerprint phase i b"phase|"   + i as 2 bytes, big-endian          first 2 bytes, big-endian
-#   name phase i        b"phase|"   + fingerprint + i as 2 bytes, b.e.  first 2 bytes, big-endian
+#   body phase i        b"phase|"   + fingerprint + i as 2 bytes, b.e.  first 2 bytes, big-endian
 #
-# with k and i counting from 0, and n the length of the name in bytes. Phase i
+# with k and i counting from 0, and n the length of the plaintext in bytes. Phase i
 # turns the pair (2i, 2i+1) of its own part: there are 4 for the fingerprint
-# (from the key alone, since it has to be read first) and n // 2 for the name.
+# (from the key alone, since it has to be read first) and n // 2 for the body.
 def _hash(master: bytes, purpose: bytes, data: bytes) -> bytes:
     return hmac.digest(master, purpose + b"|" + data, hashlib.sha256)
 
@@ -91,7 +92,7 @@ def _keystream(master: bytes, fingerprint: bytes, n: int) -> bytes:
 
 
 def _permutation(master: bytes, fingerprint: bytes, n: int) -> list[int]:
-    """Byte i of the name goes to slot order[i], which is harmonic 8 + order[i] + 1.
+    """Byte i of the plaintext goes to slot order[i], which is harmonic 8 + order[i] + 1.
 
     Each position is ranked by its own HMAC. Sorting the ranks as byte strings
     gives a keyed permutation that any language can reproduce exactly.
@@ -167,18 +168,20 @@ def extension_context(extension: str) -> bytes:
     return extension.encode("utf-8").lower()
 
 
-def encrypt(name: str, key: str, context: bytes = b"", salt: bytes | None = None) -> str:
-    """salt is required: private random bytes, or SHARED_SALT for old names.
+def encrypt(plaintext: str, key: str, context: bytes = b"", salt: bytes | None = None) -> str:
+    """Encrypt 1 to MAX_PLAINTEXT_BYTES bytes of text (counted in UTF-8).
 
-    context is anything the reader will also know, like the visible extension.
+    salt is required: private random bytes, or SHARED_SALT for old tokens.
+    context is anything the reader will also know: what the text is for, or a
+    file's visible extension.
 
     Neither is stored: decrypt() needs the same context and salt.
     """
     _check_salt(salt)
-    data = name.encode("utf-8")
+    data = plaintext.encode("utf-8")
     n = len(data)
-    if not 0 < n <= MAX_BYTES:
-        raise ValueError(f"name must be 1 to {MAX_BYTES} bytes in UTF-8, got {n}")
+    if not 0 < n <= MAX_PLAINTEXT_BYTES:
+        raise ValueError(f"plaintext must be 1 to {MAX_PLAINTEXT_BYTES} bytes in UTF-8, got {n}")
     master = master_key(key, salt)
     fingerprint = _fingerprint(data, master, context)
     ks = _keystream(master, fingerprint, n)
@@ -197,13 +200,24 @@ def encrypt(name: str, key: str, context: bytes = b"", salt: bytes | None = None
     # turning a pair of them keeps it. So by Cauchy-Schwarz each amplitude is off by at most
     #     1/4 * sum|row|  <=  1/4 * sqrt(L) * sqrt(2/(L+1))  <  sqrt(2)/4  ~  0.354
     # which is below 1/2, so round() recovers every byte exactly.
-    # (With x1 the bound would be 0.71: no guarantee.)
+    # (With x1 the bound would be 0.71: no guarantee.) L is not limited here: the
+    # factor sqrt(L/(L+1)) only gets closer to 1. At L = 180 the bound is 0.3526.
     # There is room to spare: any one sample may also be off by 1, adding at most
     # sqrt(2)/(L+1). The tightest case is L = 9: 0.335 + 0.141 = 0.477, still under 1/2.
     # So it does not matter that languages' sin and cos differ in the last digits and
-    # may, about once in a billion names, round a sample the other way.
-    # It also fits int16. Turning keeps sum(a^2) <= 128^2 * L, so for L <= 95
-    #     |2*y|  <=  2 * 128 * sqrt(L) * sqrt((L+1)/2)  <  17,300.
+    # may, about once in a billion texts, round a sample the other way.
+    # Why at most 180 samples: that is the largest L where every round(2*y) fits int16.
+    # Amplitudes are at most 128 before turning, and turning keeps sum(a^2) <= 128^2 * L
+    # (one amplitude can grow to sqrt(2)*128, but only by taking from its partner).
+    # A point is y = sum a_n * s_n with s_n = sin(n*pi*j/(L+1)) and sum(s^2) = (L+1)/2.
+    # So by Cauchy-Schwarz
+    #     |2*y|  <=  2 * 128*sqrt(L) * sqrt((L+1)/2)  =  128 * sqrt(2*L*(L+1))
+    # which grows with L and is 32,673.9 at L = 180: under 32,767, so all L <= 180 fit.
+    # L = 181 does not. Take the middle point, j = 91, where s = 1, 0, -1, 0, ..., 1.
+    # Phases can turn all 90 pairs (-128, -128) to put their full length sqrt(2)*128
+    # against it, and the last amplitude, left unturned, adds -128:
+    #     2*y  =  -2 * (90 * sqrt(2)*128 + 128)  =  -32,839  <  -32,768.
+    # Such phases are unlikely, but nothing rules them out for some key.
     q = [round(2 * y) for y in _synthesize(amps)]
     return _to_text(struct.pack(f">{len(q)}h", *q))
 
@@ -221,8 +235,10 @@ def samples(token: str) -> list[float]:
     return [q / 2 for q in struct.unpack(f">{len(raw) // 2}h", raw)]
 
 
-def looks_like_token(text: str) -> bool:
+def looks_like_token(text: str, max_bytes: int = FILENAME_MAX_BYTES) -> bool:
     """Whether some key could have made this text. Needs no key, so it cannot tell which.
+
+    By default only tokens that fit in a file name count.
 
     Length and alphabet alone would accept names like "my-holiday-pictures-2019".
     But bytes only reach amplitude 128, or sqrt(2) * 128 ~ 181 after turning a pair,
@@ -232,7 +248,7 @@ def looks_like_token(text: str) -> bool:
         wave = samples(text)
     except ValueError:
         return False
-    return 0 < len(wave) - FINGERPRINT_BYTES <= MAX_BYTES and max(map(abs, _analyze(wave))) < 182
+    return 0 < len(wave) - FINGERPRINT_BYTES <= max_bytes and max(map(abs, _analyze(wave))) < 182
 
 
 def decrypt(token: str, key: str, context: bytes = b"", salt: bytes | None = None) -> str:
@@ -252,9 +268,9 @@ def decrypt(token: str, key: str, context: bytes = b"", salt: bytes | None = Non
 
 
 def _unscramble(wave: list[float], master: bytes) -> tuple[bytes, bytes]:
-    """Undo encrypt() without checking the result. Returns the name's bytes and the stored fingerprint."""
+    """Undo encrypt() without checking the result. Returns the plaintext's bytes and the stored fingerprint."""
     n = len(wave) - FINGERPRINT_BYTES
-    if not 0 < n <= MAX_BYTES:
+    if not 0 < n <= MAX_PLAINTEXT_BYTES:
         raise ValueError("wrong number of samples")
     amps = _analyze(wave)
     head, tail = amps[:FINGERPRINT_BYTES], amps[FINGERPRINT_BYTES:]

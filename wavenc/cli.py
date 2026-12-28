@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from . import plot
-from .core import encrypt
+from .core import MAX_PLAINTEXT_BYTES, encrypt
 from .files import UnknownName, WavencError, hidden_name, plan_renames, rename_all, revealed_name, unignored_env
 from .keys import SALT_BYTES, SALT_NAME, Salt, created_message, read_key, read_salt, user_salt_path
 
@@ -44,13 +44,13 @@ def _announced(salt: Salt) -> Salt:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="wavenc", description="Standing-wave filename obfuscation. NOT SECURE.")
+    parser = argparse.ArgumentParser(prog="wavenc", description="Encrypts short texts and file names inside standing waves. Experimental, NOT SECURE.")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    enc = commands.add_parser("enc", help="obfuscate one name")
-    enc.add_argument("name")
-    dec = commands.add_parser("dec", help="recover one name")
-    dec.add_argument("token")
+    enc = commands.add_parser("enc", help="encrypt a short text")
+    enc.add_argument("plaintext", help=f"plaintext to encrypt, up to {MAX_PLAINTEXT_BYTES} bytes")
+    dec = commands.add_parser("dec", help="decrypt a token")
+    dec.add_argument("token", help="a token, or a hidden file name with its extension")
     draw = commands.add_parser("plot", help="draw a token's wave as a PNG")
     draw.add_argument("token")
     draw.add_argument("output", nargs="?", type=Path, default=Path("wave.png"), help="default: wave.png")
@@ -59,9 +59,9 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("saltgen", help="print a new random salt, as a line for .env")
     commands.add_parser("tui", help="open the terminal app (also the default with no arguments)")
 
-    hide = commands.add_parser("hide", help="obfuscate every file name in a directory")
+    hide = commands.add_parser("hide", help="encrypt every file name in a directory", description="Encrypt every file name in a directory.")
     hide.add_argument("--hide-ext", action="store_true", help="encrypt the extension too")
-    reveal = commands.add_parser("reveal", help="undo hide")
+    reveal = commands.add_parser("reveal", help="undo hide", description="Decrypt the file names that hide made.")
     reveal.add_argument("--skip-unknown", action="store_true", help="leave files alone whose names are not tokens")
     for sub in (hide, reveal):
         sub.add_argument("dir", type=Path)
@@ -71,14 +71,14 @@ def _parser() -> argparse.ArgumentParser:
         sub.add_argument("key", nargs="?", help="visible in shell history: better leave it out and be asked")
         sub.add_argument("--key-file", type=Path, metavar="PATH", help="read the key from the first line of a file")
         sub.add_argument("--salt-file", type=Path, metavar="PATH", help="read the salt from a file")
-        sub.add_argument("--shared-salt", action="store_true", help="use the old salt that everyone shares, for older names")
+        sub.add_argument("--shared-salt", action="store_true", help="use the old salt that everyone shares, for older tokens")
     return parser
 
 
 def _options_first(argv: list[str]) -> list[str]:
     """Reorder to: command, options, "--", everything else.
 
-    Tokens, names and keys may start with "-", and only "--" makes argparse
+    Tokens, plaintexts and keys may start with "-", and only "--" makes argparse
     accept them. For hide and reveal, anything with a dash stays an option, so
     a typo like --dry-rum is an error and not a key.
     """
@@ -107,20 +107,20 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(_options_first(argv or ["tui"]))
     try:
         if "key" in args:
-            # Only commands that make new names may create a salt: for old names it would be the wrong one.
+            # Only commands that make new tokens may create a salt: for old tokens it would be the wrong one.
             found = _announced(read_salt(args.salt_file, args.shared_salt, create=args.command in ("enc", "hide")))
             salt = found.value
             args.key = read_key(args.key, args.key_file, confirm=args.command == "hide")
         if args.command == "enc":
-            print(encrypt(args.name, args.key, salt=salt))
+            print(encrypt(args.plaintext, args.key, salt=salt))
         elif args.command == "dec":
-            print(revealed_name(args.token, args.key, salt))
+            print(revealed_name(args.token, args.key, salt, MAX_PLAINTEXT_BYTES))
         elif args.command == "plot":
             plot.render(args.token, args.output)
             print(f"saved {args.output}")
         elif args.command == "keygen":
             print(secrets.token_urlsafe(16))  # 128 random bits
-            print("Store this key somewhere safe: without it, hidden names cannot be recovered.", file=sys.stderr)
+            print("Store this key somewhere safe: without it, nothing encrypted with it can be recovered.", file=sys.stderr)
         elif args.command == "saltgen":
             print(f"{SALT_NAME}={secrets.token_hex(SALT_BYTES)}")
             print("Back up this salt along with your key: losing either one loses the names.", file=sys.stderr)

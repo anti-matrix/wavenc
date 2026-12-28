@@ -102,7 +102,7 @@ def read_salt(salt_file: Path | None, shared: bool = False, create: bool = False
         if not create:
             raise WavencError(
                 f"no salt found: not in --salt-file, {SALT_NAME}, .env in this folder or {path}. "
-                "Names made without a private salt (before 0.5.1) need --shared-salt"
+                "Tokens made without a private salt (before 0.5.1) need --shared-salt"
             )
         create_salt_file(path)
         created = True

@@ -1,8 +1,8 @@
 {
   "name": "wavenc",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": true,
-  "description": "Experimental filename obfuscation that stores data inside standing waves",
+  "description": "Experimental cipher for short texts that stores them inside standing waves",
   "type": "module",
   "exports": "./src/index.js",
   "files": ["src"],

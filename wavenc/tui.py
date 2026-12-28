@@ -11,7 +11,7 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, Checkbox, DataTable, Footer, Input, Static, TabbedContent, TabPane
 
 from . import core, plot
-from .core import SHARED_SALT, encrypt
+from .core import MAX_PLAINTEXT_BYTES, SHARED_SALT, encrypt
 from .files import (
     WavencError, git_would_publish, hidden_name, plan_renames, rename_all, revealed_name, unignored_env,
 )
@@ -24,6 +24,8 @@ class WavencApp(App):
     Input, .panel { border-title-color: $text-muted; }
     .panel { height: auto; min-height: 3; border: round $surface-lighten-2; padding: 0 1; }
     .function { height: 1fr; }
+    #token-box { max-height: 45%; }  /* the longest tokens scroll on a small screen */
+    #token-out.error { color: $text-error; }
     .panel.error, #status.error { color: $text-error; }
     TabbedContent, ContentSwitcher, TabPane { height: 1fr; padding: 0; }
     Horizontal { height: 3; }
@@ -55,18 +57,18 @@ class WavencApp(App):
             yield self._input("salt", "Salt", "paste your salt (hex)", value=self.first_salt.value.hex(), password=True)
         with TabbedContent():
             with TabPane("Encrypt", id="encrypt-tab"):
-                yield self._input("name", "Name", "type a file name")
-                yield self._panel("token-out", "Token")
-                yield self._function("encrypt-function")
+                yield self._input("name", "Plaintext", f"type a short text or a file name, up to {MAX_PLAINTEXT_BYTES} bytes")
+                yield self._scrolling("token-out", "Token", id="token-box")
+                yield self._scrolling("encrypt-function", "Wave function", classes="panel function")
                 with Horizontal():
                     yield Button("Copy token", id="copy-token")
                     yield Button("View wave", id="encrypt-wave")
             with TabPane("Decrypt", id="decrypt-tab"):
-                yield self._input("token", "Token", "paste a token")
-                yield self._panel("name-out", "Name")
-                yield self._function("decrypt-function")
+                yield self._input("token", "Token", "paste a token or a hidden file name")
+                yield self._panel("name-out", "Plaintext")
+                yield self._scrolling("decrypt-function", "Wave function", classes="panel function")
                 with Horizontal():
-                    yield Button("Copy name", id="copy-name")
+                    yield Button("Copy plaintext", id="copy-name")
                     yield Button("View wave", id="decrypt-wave")
             with TabPane("Folder", id="folder-tab"):
                 yield self._input("folder", "Folder", "path of the folder to rename files in")
@@ -102,9 +104,9 @@ class WavencApp(App):
         return panel
 
     @staticmethod
-    def _function(id: str) -> VerticalScroll:
-        box = VerticalScroll(Static(id=id, markup=False), classes="panel function")
-        box.border_title = "Wave function"
+    def _scrolling(content_id: str, title: str, classes: str = "panel", **options) -> VerticalScroll:
+        box = VerticalScroll(Static(id=content_id, markup=False), classes=classes, **options)
+        box.border_title = title
         return box
 
     def on_mount(self) -> None:
@@ -144,7 +146,7 @@ class WavencApp(App):
         self.query_one("#discard-salt", Button).disabled = not self.new_salt
         self.query_one("#salt-info", Static).set_class(error, "error").update(str(message) or (
             f"Your own salt file is {user_salt_path()}. New salt makes a separate one for this folder. "
-            "The shared salt is only for names made without a private one."
+            "The shared salt is only for tokens made without a private one."
         ))
 
     @on(Button.Pressed, "#new-salt")
@@ -161,7 +163,7 @@ class WavencApp(App):
         self.new_salt = secrets.token_bytes(SALT_BYTES)
         self.show_salt_info(
             f"New salt ready, not in use yet. Save it to {env}? It is used whenever you start wavenc in that "
-            "folder. Names hidden with another salt still need that one." + self.git_warning(env)
+            "folder. Anything encrypted with another salt still needs that one." + self.git_warning(env)
         )
 
     @on(Button.Pressed, "#discard-salt")
@@ -225,7 +227,9 @@ class WavencApp(App):
     @on(Input.Changed, "#token")
     def update_decrypt(self) -> None:
         token = self.field("token").strip()
-        self.name_found = self.convert(revealed_name, token, "#name-out")
+        self.name_found = self.convert(
+            lambda text, key, salt: revealed_name(text, key, salt, MAX_PLAINTEXT_BYTES), token, "#name-out"
+        )
         self.query_one("#decrypt-function", Static).update(plot.wave_function(os.path.splitext(token)[0]))
 
     def convert(self, function, text: str, output: str) -> str:
@@ -247,7 +251,7 @@ class WavencApp(App):
 
     @on(Button.Pressed, "#copy-token, #copy-name")
     def copy_result(self, event: Button.Pressed) -> None:
-        what, text = ("Token", self.token) if event.button.id == "copy-token" else ("Name", self.name_found)
+        what, text = ("Token", self.token) if event.button.id == "copy-token" else ("Plaintext", self.name_found)
         if text:
             self.copy_to_clipboard(text)
             self.say(f"{what} copied.")
@@ -342,7 +346,7 @@ class WavencApp(App):
         if token:
             self.view_wave(token)
         else:
-            self.say("Nothing to draw yet: enter a name or token, or preview a folder and pick a row.", error=True)
+            self.say("Nothing to draw yet: enter a text or token, or preview a folder and pick a row.", error=True)
 
     @work(group="wave", exclusive=True)
     async def view_wave(self, token: str) -> None:

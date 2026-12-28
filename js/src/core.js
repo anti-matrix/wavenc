@@ -1,5 +1,5 @@
 /**
- * Standing-wave cipher. Experimental.
+ * Standing-wave cipher for short texts. Experimental.
  *
  * A port of wavenc/core.py, which explains the format and proves that decoding
  * is exact. Must reproduce tests/vectors.json.
@@ -9,13 +9,14 @@
 import { scryptAsync } from "@noble/hashes/scrypt.js";
 
 export const FINGERPRINT_BYTES = 8;
-export const MAX_BYTES = 87;
+/** With the fingerprint, 180 samples: the most that always fit 16 bits. core.py has the proof. */
+export const MAX_PLAINTEXT_BYTES = 172;
 export const MIN_SALT_BYTES = 16;
 const NONE = new Uint8Array(0);
 const SHARED = "wavenc v0.4";
 
 /**
- * The salt of v0.4, the same for everyone: only for names made without a private one.
+ * The salt of v0.4, the same for everyone: only for tokens made without a private one.
  * Too short to be a private salt, so the two can never be confused.
  */
 export const SHARED_SALT = new TextEncoder().encode(SHARED);
@@ -82,7 +83,7 @@ async function keystream(master, fingerprint, n) {
   return join(...(await Promise.all(blocks))).slice(0, n);
 }
 
-/** Byte i of the name goes to slot order[i]. */
+/** Byte i of the plaintext goes to slot order[i]. */
 export async function permutation(master, fingerprint, n) {
   const ranks = await Promise.all(range(n).map((i) => hash(master, "shuffle", fingerprint, uint16(i))));
   const order = new Array(n);
@@ -106,7 +107,7 @@ export async function phases(master, fingerprint, count) {
 // --- The wave ---
 
 /** Rotate each pair of amplitudes by its angle; direction -1 undoes +1. */
-function turn(amps, angles, direction) {
+export function turn(amps, angles, direction) {
   const out = [...amps];
   angles.forEach((phase, i) => {
     const t = (direction * 2 * Math.PI * phase) / 65536;
@@ -119,7 +120,7 @@ function turn(amps, angles, direction) {
 }
 
 /** out[j-1] = sum over n of values[n-1] * sin(n*pi*j / (L+1)): DST-I, its own inverse up to 2/(L+1). */
-function sineTransform(values) {
+export function sineTransform(values) {
   const L = values.length;
   return range(L).map((j) =>
     values.reduce((sum, v, n) => sum + v * Math.sin(((n + 1) * Math.PI * (j + 1)) / (L + 1)), 0),
@@ -163,26 +164,29 @@ export function extensionContext(extension) {
 function checked({ context = NONE, salt } = {}) {
   if (!(context instanceof Uint8Array)) throw new TypeError("context must be a Uint8Array");
   if (salt === undefined || salt === null) {
-    throw new TypeError("salt is required: pass your own (16 or more random bytes), or SHARED_SALT for names made before 0.5.1");
+    throw new TypeError("salt is required: pass your own (16 or more random bytes), or SHARED_SALT for tokens made before 0.5.1");
   }
   if (!(salt instanceof Uint8Array)) throw new TypeError("salt must be a Uint8Array");
   if (context.length > 255) throw new Error("context must be at most 255 bytes");
   if (salt.length < MIN_SALT_BYTES && !isShared(salt)) {
-    throw new Error(`salt must be at least ${MIN_SALT_BYTES} bytes, or SHARED_SALT for names made before 0.5.1`);
+    throw new Error(`salt must be at least ${MIN_SALT_BYTES} bytes, or SHARED_SALT for tokens made before 0.5.1`);
   }
   return { context, salt };
 }
 
 /**
- * options.salt: required. Private random bytes, at least 16, or SHARED_SALT for old names.
- * options.context: bytes the reader will also know, like the visible extension.
+ * Encrypt 1 to MAX_PLAINTEXT_BYTES bytes of text (counted in UTF-8).
+ * options.salt: required. Private random bytes, at least 16, or SHARED_SALT for old tokens.
+ * options.context: bytes the reader will also know: what the text is for, or a file's visible extension.
  * Neither is stored: decrypt() needs the same salt and context.
  */
-export async function encrypt(name, key, options) {
+export async function encrypt(plaintext, key, options) {
   const { context, salt } = checked(options);
-  const data = utf8(name);
+  const data = utf8(plaintext);
   const n = data.length;
-  if (n < 1 || n > MAX_BYTES) throw new Error(`name must be 1 to ${MAX_BYTES} bytes in UTF-8, got ${n}`);
+  if (n < 1 || n > MAX_PLAINTEXT_BYTES) {
+    throw new Error(`plaintext must be 1 to ${MAX_PLAINTEXT_BYTES} bytes in UTF-8, got ${n}`);
+  }
   const master = await masterFor(key, salt);
   const fingerprint = await fingerprintOf(master, data, context);
   const [shifts, order, headPhases, bodyPhases] = await Promise.all([
@@ -205,17 +209,17 @@ export async function encrypt(name, key, options) {
 export async function decrypt(token, key, options) {
   const { context, salt } = checked(options);
   const wave = readSamples(token);
-  const name = wave && (await unscramble(wave, await masterFor(key, salt), context));
-  if (typeof name !== "string") {
+  const plaintext = wave && (await unscramble(wave, await masterFor(key, salt), context));
+  if (typeof plaintext !== "string") {
     throw new Error(`cannot decode ${JSON.stringify(token)}: wrong key or salt, or not a wavenc token`);
   }
-  return name;
+  return plaintext;
 }
 
-/** The name, or null if its fingerprint is not the one stored in the wave. */
+/** The plaintext, or null if its fingerprint is not the one stored in the wave. */
 async function unscramble(wave, master, context) {
   const n = wave.length - FINGERPRINT_BYTES;
-  if (n < 1 || n > MAX_BYTES) return null;
+  if (n < 1 || n > MAX_PLAINTEXT_BYTES) return null;
   const amps = sineTransform(wave).map((a) => (a * 2) / (wave.length + 1));
   const toBytes = (values) => values.map((a) => Math.round(a) + 128);
 

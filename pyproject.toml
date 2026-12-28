@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wavenc"
-version = "0.5.1"
-description = "Experimental, NOT SECURE filename obfuscation using standing waves"
+version = "0.6.0"
+description = "Experimental, NOT SECURE cipher for short texts and file names, using standing waves"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

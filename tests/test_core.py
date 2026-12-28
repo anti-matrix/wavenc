@@ -14,8 +14,8 @@ from pathlib import Path
 import pytest
 
 import wavenc
-from wavenc import SHARED_SALT, core
-from wavenc.core import _analyze, _synthesize, _fingerprint, _permutation, _phases, _turn, extension_context, looks_like_token, master_key, samples
+from wavenc import MAX_PLAINTEXT_BYTES, SHARED_SALT, core
+from wavenc.core import FILENAME_MAX_BYTES, _analyze, _synthesize, _fingerprint, _permutation, _phases, _turn, extension_context, looks_like_token, master_key, samples
 
 ROOT = Path(__file__).parent.parent
 KEY = "chave123"
@@ -65,6 +65,21 @@ def test_random_round_trips(batch, fast_keys):
         assert decrypt(encrypt(name, key), key) == name, (name, key)
 
 
+@pytest.mark.parametrize("batch", range(4))
+def test_random_round_trips_of_long_texts(batch, fast_keys):
+    rng = random.Random(f"long-{batch}")
+    for size in range(FILENAME_MAX_BYTES + 1 + batch, MAX_PLAINTEXT_BYTES + 1, 4):  # the batches cover every length
+        text, key = random_name(rng, size), random_name(rng, rng.randint(1, 30))
+        assert decrypt(encrypt(text, key), key) == text, (text, key)
+
+
+def test_the_two_limits():
+    """172 comes from the 16-bit samples, 87 from file names. A 480-character token is no file name."""
+    assert (MAX_PLAINTEXT_BYTES, FILENAME_MAX_BYTES) == (172, 87)
+    assert len(encrypt("x" * FILENAME_MAX_BYTES, KEY)) == 254
+    assert len(encrypt("x" * MAX_PLAINTEXT_BYTES, KEY)) == 480
+
+
 def test_different_keys_give_different_tokens():
     assert encrypt("report.pdf", "chave123") != encrypt("report.pdf", "chave124")
 
@@ -76,9 +91,9 @@ def test_token_is_filename_safe_and_fits(size):
     assert len(token) <= 254
 
 
-@pytest.mark.parametrize("name", ["", "x" * 88, "é" * 44])
+@pytest.mark.parametrize("name", ["", "x" * 173, "é" * 87])
 def test_bad_length_is_rejected(name):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="1 to 172 bytes"):
         encrypt(name, KEY)
 
 
@@ -114,7 +129,7 @@ def test_core_does_not_use_pythons_random_module():
     assert "random" not in {a.name for n in imports for a in n.names} | {getattr(n, "module", None) for n in imports}
 
 
-@pytest.mark.parametrize("size", [1, 2, 87])
+@pytest.mark.parametrize("size", [1, 2, 87, 172])
 def test_permutation_uses_every_slot_once(size):
     assert sorted(_permutation(b"m" * 32, b"f" * 8, size)) == list(range(size))
 
@@ -187,7 +202,7 @@ def nudged(token, changes):
     return base64.urlsafe_b64encode(struct.pack(f">{len(q)}h", *q)).decode().rstrip("=")
 
 
-@pytest.mark.parametrize("name", ["a", "ab", "relatório final.pdf", "x" * 87])
+@pytest.mark.parametrize("name", ["a", "ab", "relatório final.pdf", "x" * 87, "x" * 172])
 def test_any_one_sample_may_be_off_by_one(name):
     """Languages' sin and cos differ slightly, so another program may round a sample the other way."""
     token = encrypt(name, KEY)
@@ -229,7 +244,7 @@ def test_text_must_be_exactly_a_token():
 
 
 def test_text_too_long_to_be_a_token_is_rejected():
-    assert_rejected("A" * 256, KEY)  # 96 samples
+    assert_rejected("A" * 483, KEY)  # 181 samples
     assert_rejected("A" * 400_000, KEY)  # at once, without analyzing the wave
 
 
@@ -252,6 +267,45 @@ def test_the_slow_step_runs_once_per_key(monkeypatch):
         name = f"IMG_{n}"
         assert decrypt(encrypt(name, "a key no other test uses"), "a key no other test uses") == name
     assert len(runs) == 1
+
+
+MAX_SAMPLES = MAX_PLAINTEXT_BYTES + core.FINGERPRINT_BYTES
+
+
+def worst_wave(L, j):
+    """Amplitudes and phases that push point j as far down as bytes and phases can.
+
+    A pair is longest at (-128, -128). Its phase then points it straight against
+    (sin(n*pi*j/(L+1)), sin((n+1)*pi*j/(L+1))), so nothing of its length is wasted.
+    """
+    s = [math.sin(n * math.pi * j / (L + 1)) for n in range(1, L + 1)]
+    against = [math.atan2(-s[i + 1], -s[i]) - math.atan2(-128, -128) for i in range(0, L - 1, 2)]
+    amps = [-128] * L
+    if L % 2 and s[-1] < 0:
+        amps[-1] = 127
+    return amps, [round(angle / (2 * math.pi) * 65536) % 65536 for angle in against]
+
+
+@pytest.mark.parametrize("L", [9, 10, 94, 95, 96, MAX_SAMPLES - 1, MAX_SAMPLES])
+def test_worst_waves_fit_16_bits_and_decode_exactly(L):
+    highest = 0
+    for j in range(1, L + 1):
+        amps, phases = worst_wave(L, j)
+        for turned_by in (phases, [(p + 32768) % 65536 for p in phases]):  # half a turn: the same, upwards
+            stored = [round(2 * y) for y in _synthesize(_turn(amps, turned_by, 1))]
+            struct.pack(f">{L}h", *stored)  # raises if one does not fit
+            highest = max(highest, *map(abs, stored))
+            exact = _turn(_analyze([q / 2 for q in stored]), turned_by, -1)
+            assert max(abs(x - a) for x, a in zip(exact, amps)) <= math.sqrt(2) / 4
+    if L == MAX_SAMPLES:
+        assert highest == 32674  # the worst case is really reached here, close to 32767
+
+
+def test_the_maximum_is_the_largest_possible():
+    """With one sample more, some wave would not fit in 16 bits."""
+    L = MAX_SAMPLES + 1
+    amps, phases = worst_wave(L, (L + 1) // 2)
+    assert min(round(2 * y) for y in _synthesize(_turn(amps, phases, 1))) < -(2**15)
 
 
 def test_largest_possible_waves_survive_rounding_to_16_bits():
@@ -348,6 +402,12 @@ def test_shared_salt_is_the_one_from_v04_and_cannot_be_a_private_one():
 def test_salt_goes_into_scrypt_under_its_own_label():
     options = dict(n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
     assert master_key(KEY, SALT) == hashlib.scrypt(KEY.encode(), salt=b"wavenc v0.5|" + SALT, **options)
+
+
+def test_a_token_too_long_for_a_file_name_only_counts_with_the_core_limit():
+    token = encrypt("x" * (FILENAME_MAX_BYTES + 1), KEY)
+    assert not looks_like_token(token)
+    assert looks_like_token(token, MAX_PLAINTEXT_BYTES)
 
 
 def test_every_token_looks_like_one(fast_keys):

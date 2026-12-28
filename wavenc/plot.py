@@ -29,7 +29,7 @@ def wave_function(token: str) -> str:
     """The wave written out as a formula, or "" if the text is not a token.
 
     No key needed, but these are the amplitudes after mixing by the secret
-    phases, not the bytes of the name. Rounded to 1 decimal.
+    phases, not the bytes of the plaintext. Rounded to 1 decimal.
     """
     try:
         amps = [round(a, 1) for a in _analyze(samples(token))]
@@ -56,7 +56,7 @@ def render(token: str, output: Path) -> None:
 
     ink, muted, blue = "#191919", "#666666", "#257de0"
     end = len(wave) + 1
-    size = 8 if len(wave) <= 40 else 5  # keep the dots apart on long names
+    size = 8 if len(wave) <= 40 else 5  # keep the dots apart on long texts
     fig = Figure(figsize=(10, 4.5), layout="constrained")
     ax = fig.add_subplot()
     ax.axhline(0, color="#d9d9d9", linewidth=1, zorder=0)

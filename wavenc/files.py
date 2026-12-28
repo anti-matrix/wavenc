@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .core import SHARED_SALT, decrypt, encrypt, extension_context, looks_like_token
+from .core import FILENAME_MAX_BYTES, SHARED_SALT, decrypt, encrypt, extension_context, looks_like_token
 
 MAX_FILENAME = 255
 
@@ -31,15 +31,19 @@ def _check_filename(name: str) -> None:
 def hidden_name(name: str, key: str, hide_ext: bool, salt: bytes) -> str:
     # The visible extension is the context, so a.txt and a.pdf get unrelated tokens.
     stem, ext = (name, "") if hide_ext else os.path.splitext(name)
+    size = len(stem.encode("utf-8"))
+    if size > FILENAME_MAX_BYTES:  # the core could, but its token would be too long for a file name
+        raise WavencError(f"name must be at most {FILENAME_MAX_BYTES} bytes in UTF-8, got {size}")
     return encrypt(stem, key, extension_context(ext), salt) + ext
 
 
-def revealed_name(name: str, key: str, salt: bytes) -> str:
+def revealed_name(name: str, key: str, salt: bytes, max_bytes: int = FILENAME_MAX_BYTES) -> str:
+    """Undo hidden_name(). With the core's max_bytes it reads any token, not only file names."""
     # Tokens never contain a dot, so a missing extension needs no flag:
     # the whole original name is inside the token.
     token, ext = os.path.splitext(name)
-    if not looks_like_token(token):
-        raise UnknownName(f"cannot decode {name!r}: not a wavenc name")
+    if not looks_like_token(token, max_bytes):
+        raise UnknownName(f"cannot decode {name!r}: not a wavenc token")
     try:
         return decrypt(token, key, extension_context(ext), salt) + ext
     except ValueError:
@@ -50,7 +54,7 @@ def revealed_name(name: str, key: str, salt: bytes) -> str:
             ) from None
         hint = ", or the extension was changed" if ext else ""
         if salt != SHARED_SALT:
-            hint += ". Names made without a private salt need the shared one (--shared-salt)"
+            hint += ". Tokens made without a private salt need the shared one (--shared-salt)"
         raise WavencError(f"cannot decode {name!r}: wrong key or salt{hint}") from None
 
 

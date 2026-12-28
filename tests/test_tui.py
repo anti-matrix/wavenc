@@ -128,8 +128,8 @@ async def test_wrong_key_is_explained_but_the_wave_is_still_readable(app, pilot,
 async def test_bad_input_is_explained(app, pilot, tmp_path, monkeypatch):
     await fill(app, pilot, name="a.txt")
     assert "key" in text(app, "token-out")
-    await fill(app, pilot, key=KEY, name="x" * 88, token="[not a token]")
-    assert "87 bytes" in text(app, "token-out")
+    await fill(app, pilot, key=KEY, name="x" * 173, token="[not a token]")
+    assert "172 bytes" in text(app, "token-out")
     assert "cannot decode" in text(app, "name-out")
     assert text(app, "encrypt-function") == text(app, "decrypt-function") == ""
     await press(app, pilot, "copy-token")
@@ -243,8 +243,18 @@ async def test_view_wave_on_the_decrypt_tab(app, pilot, tmp_path, monkeypatch):
 
 
 @tui_test
+async def test_a_text_longer_than_a_file_name_makes_the_round_trip(app, pilot, tmp_path, monkeypatch):
+    plaintext = "x" * core.MAX_PLAINTEXT_BYTES
+    await fill(app, pilot, key=KEY, name=plaintext)
+    token = text(app, "token-out")
+    assert token == encrypt(plaintext, KEY)
+    await fill(app, pilot, token=token)
+    assert text(app, "name-out") == plaintext
+
+
+@tui_test
 async def test_everything_fits_in_an_80x24_terminal(app, pilot, tmp_path, monkeypatch):
-    name = "x" * 87
+    name = "x" * core.MAX_PLAINTEXT_BYTES
     await fill(app, pilot, key=KEY, name=name, token=encrypt(name, KEY))
     for tab in ("encrypt-tab", "decrypt-tab", "folder-tab", "salt-tab"):
         app.query_one(TabbedContent).active = tab
