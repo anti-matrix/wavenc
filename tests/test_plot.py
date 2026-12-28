@@ -4,10 +4,10 @@ import re
 import pytest
 
 from wavenc import plot
-from wavenc.core import encrypt, samples
+from wavenc.core import SHARED_SALT, encrypt, samples
 from wavenc.files import WavencError
 
-TOKEN = encrypt("relatório final.pdf", "chave123")
+TOKEN = encrypt("relatório final.pdf", "chave123", salt=SHARED_SALT)
 END = len(samples(TOKEN)) + 1
 
 

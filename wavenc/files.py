@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .core import decrypt, encrypt, extension_context, looks_like_token
+from .core import SHARED_SALT, decrypt, encrypt, extension_context, looks_like_token
 
 MAX_FILENAME = 255
 
@@ -28,13 +28,13 @@ def _check_filename(name: str) -> None:
         raise WavencError(f"new name would exceed {MAX_FILENAME} bytes")
 
 
-def hidden_name(name: str, key: str, hide_ext: bool, salt: bytes = b"") -> str:
+def hidden_name(name: str, key: str, hide_ext: bool, salt: bytes) -> str:
     # The visible extension is the context, so a.txt and a.pdf get unrelated tokens.
     stem, ext = (name, "") if hide_ext else os.path.splitext(name)
     return encrypt(stem, key, extension_context(ext), salt) + ext
 
 
-def revealed_name(name: str, key: str, salt: bytes = b"") -> str:
+def revealed_name(name: str, key: str, salt: bytes) -> str:
     # Tokens never contain a dot, so a missing extension needs no flag:
     # the whole original name is inside the token.
     token, ext = os.path.splitext(name)
@@ -49,6 +49,8 @@ def revealed_name(name: str, key: str, salt: bytes = b"") -> str:
                 "(reveal it with that version), or the extension was added later"
             ) from None
         hint = ", or the extension was changed" if ext else ""
+        if salt != SHARED_SALT:
+            hint += ". Names made without a private salt need the shared one (--shared-salt)"
         raise WavencError(f"cannot decode {name!r}: wrong key or salt{hint}") from None
 
 
@@ -97,16 +99,18 @@ def plan_renames(
 
 
 def unignored_env(folder: Path) -> list[Path]:
-    """The .env files, from this folder up to the root of its git repository, that git does not ignore."""
+    """The .env files, from this folder up to the root of its git repository, that git would publish."""
     folder = folder.resolve()
-    chain = [folder, *folder.parents]
-    root = next((i for i, p in enumerate(chain) if (p / ".git").exists()), None)
-    if root is None or not shutil.which("git"):
-        return []
-    found = [p / ".env" for p in chain[: root + 1] if (p / ".env").is_file()]
+    return [p / ".env" for p in (folder, *folder.parents) if (p / ".env").is_file() and git_would_publish(p / ".env")]
+
+
+def git_would_publish(path: Path) -> bool:
+    """Whether the file, which may not exist yet, is in a git repository that does not ignore it."""
+    if not any((p / ".git").exists() for p in path.resolve().parents) or not shutil.which("git"):
+        return False
     # Exit code 1 means "not ignored". This includes a file that was already committed.
-    command = ["git", "-c", "core.fsmonitor=false", "check-ignore", "-q", ".env"]
-    return [p for p in found if subprocess.run(command, cwd=p.parent, capture_output=True).returncode == 1]
+    command = ["git", "-c", "core.fsmonitor=false", "check-ignore", "-q", path.name]
+    return subprocess.run(command, cwd=path.parent, capture_output=True).returncode == 1
 
 
 def rename_all(plan: list[tuple[Path, Path]]) -> None:

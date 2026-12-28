@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { decrypt, encrypt, extensionContext, samples } from "../src/index.js";
+import * as wavenc from "../src/index.js";
+import { extensionContext, samples, SHARED_SALT } from "../src/index.js";
 import { FINGERPRINT_BYTES, fingerprintOf, importMaster, masterKey, permutation, phases, toText } from "../src/core.js";
 
 const VECTORS = JSON.parse(readFileSync(new URL("../../tests/vectors.json", import.meta.url)));
 const KEY = "chave123";
+const encrypt = (name, key, options) => wavenc.encrypt(name, key, { salt: SHARED_SALT, ...options });
+const decrypt = (token, key, options) => wavenc.decrypt(token, key, { salt: SHARED_SALT, ...options });
 const NONE = new Uint8Array(0);
 const SALT = Uint8Array.from({ length: 32 }, (_, i) => i);
 const PDF = new TextEncoder().encode(".pdf");
@@ -32,9 +35,8 @@ test("there are vectors to check, with and without context and salt", () => {
 for (const [i, v] of VECTORS.entries()) {
   test(`vector ${i}: ${v.name.slice(0, 30)}`, async () => {
     const data = new TextEncoder().encode(v.name);
-    const options = {};
+    const options = { salt: v.salt_hex ? unhex(v.salt_hex) : SHARED_SALT };
     if (v.context_hex) options.context = unhex(v.context_hex);
-    if (v.salt_hex) options.salt = unhex(v.salt_hex);
     if ("extension" in v) assert.deepEqual(extensionContext(v.extension), options.context);
     const bytes = await masterKey(v.key, options.salt);
     assert.equal(hex(bytes), v.master_hex);
@@ -114,8 +116,29 @@ test("context and salt must both match", async () => {
   }
 });
 
-test("empty context and salt mean the same as none", async () => {
-  assert.equal(await encrypt("a", KEY, { context: NONE, salt: NONE }), await encrypt("a", KEY));
+test("an empty context means the same as none", async () => {
+  assert.equal(await encrypt("a", KEY, { context: NONE }), await encrypt("a", KEY));
+});
+
+test("the salt is required", async () => {
+  const token = await encrypt("a", KEY);
+  for (const call of [wavenc.encrypt, wavenc.decrypt]) {
+    for (const options of [undefined, {}, { context: PDF }, { salt: undefined }, { salt: null }]) {
+      await assert.rejects(call(token, KEY, options), { name: "TypeError", message: /SHARED_SALT/ });
+    }
+    // An empty salt must never quietly mean the shared one.
+    for (const n of [0, 15]) await assert.rejects(call(token, KEY, { salt: new Uint8Array(n) }), /16 bytes.*SHARED_SALT/);
+  }
+});
+
+test("the shared salt is the one from v0.4, and changing the exported array cannot change tokens", async () => {
+  assert.equal(new TextDecoder().decode(SHARED_SALT), "wavenc v0.4");
+  SHARED_SALT[0] ^= 1;
+  try {
+    await assert.rejects(encrypt("a", KEY), /16 bytes/);
+  } finally {
+    SHARED_SALT[0] ^= 1;
+  }
 });
 
 test("bad contexts and salts are errors, also when decrypting", async () => {

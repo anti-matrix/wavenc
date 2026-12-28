@@ -1,11 +1,14 @@
+import functools
 import os
 
 import pytest
 
-from wavenc import cli, files
-from wavenc.core import encrypt
+from conftest import USER_SALT
+from wavenc import cli, core, files
 
 KEY = "chave123"
+# What the commands produce here: tokens made with the salt from the tests' own salt file.
+encrypt = functools.partial(core.encrypt, salt=USER_SALT)
 FILES = ["report.pdf", "relatório final.pdf", "archive.tar.gz", "README", ".gitignore", "日本語 🌊.txt"]
 
 
@@ -209,10 +212,10 @@ def test_dec_accepts_a_hidden_file_name_with_its_extension(capsys):
 
 
 def test_reveal_explains_names_hidden_by_older_versions(tmp_path, capsys):
-    (tmp_path / (encrypt("report", KEY) + ".pdf")).touch()  # v0.4.1 ignored the extension
+    (tmp_path / (core.encrypt("report", KEY, salt=core.SHARED_SALT) + ".pdf")).touch()  # v0.4.1: shared salt, extension ignored
     before = tree(tmp_path)
     for flags in ([], ["--skip-unknown"]):
-        assert run("reveal", tmp_path, KEY, *flags) == 1
+        assert run("reveal", tmp_path, KEY, "--shared-salt", *flags) == 1
         assert "0.4.1" in capsys.readouterr().err
         assert tree(tmp_path) == before
 

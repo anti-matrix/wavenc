@@ -1,12 +1,15 @@
 import base64
+import functools
 import getpass
 
 import pytest
 
-from wavenc import cli
-from wavenc.core import encrypt
+from conftest import USER_SALT
+from wavenc import cli, core
 
 NAME = "relatório.pdf"
+# What the commands produce here: tokens made with the salt from the tests' own salt file.
+encrypt = functools.partial(core.encrypt, salt=USER_SALT)
 
 
 @pytest.fixture(autouse=True)

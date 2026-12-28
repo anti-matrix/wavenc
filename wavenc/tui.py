@@ -1,6 +1,7 @@
 """Terminal app for wavenc. Needs textual."""
 import asyncio
 import os
+import secrets
 from pathlib import Path
 
 from rich.text import Text
@@ -10,9 +11,11 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, Checkbox, DataTable, Footer, Input, Static, TabbedContent, TabPane
 
 from . import core, plot
-from .core import encrypt
-from .files import WavencError, hidden_name, plan_renames, rename_all, revealed_name, unignored_env
-from .keys import parse_salt
+from .core import SHARED_SALT, encrypt
+from .files import (
+    WavencError, git_would_publish, hidden_name, plan_renames, rename_all, revealed_name, unignored_env,
+)
+from .keys import SALT_BYTES, SALT_NAME, Salt, append_env_salt, check_env_has_no_salt, parse_salt, user_salt_path
 
 
 class WavencApp(App):
@@ -28,13 +31,16 @@ class WavencApp(App):
     #salt { width: 2fr; }
     Horizontal Button { margin-right: 1; min-width: 12; }
     DataTable { height: 1fr; }
-    #status { height: 2; padding: 0 1; }
+    #status { height: auto; min-height: 2; max-height: 6; padding: 0 1; }
     """
     BINDINGS = [("ctrl+o", "view_wave", "View wave"), ("ctrl+q", "quit", "Quit")]
 
-    def __init__(self, salt: str = ""):
+    def __init__(self, salt: Salt, notice: str = ""):
         super().__init__()
-        self.first_salt = salt  # hex, from the environment or .env
+        self.first_salt = salt
+        self.notice = notice
+        self.salt_labels = {salt.value: salt.label}  # where each known salt came from
+        self.new_salt = b""  # made by "New salt" and not saved yet
         self.ready = None  # the (key, salt) that is prepared and can be used without a pause
         self.token = ""  # result of the Encrypt tab, "" if there is none
         self.name_found = ""  # result of the Decrypt tab, "" if there is none
@@ -46,7 +52,7 @@ class WavencApp(App):
         # The salt is masked: it is pasted or prefilled, not typed.
         with Horizontal():
             yield self._input("key", "Key", "used for everything below")
-            yield self._input("salt", "Salt (hex)", "default (shared)", value=self.first_salt, password=True)
+            yield self._input("salt", "Salt", "paste your salt (hex)", value=self.first_salt.value.hex(), password=True)
         with TabbedContent():
             with TabPane("Encrypt", id="encrypt-tab"):
                 yield self._input("name", "Name", "type a file name")
@@ -73,6 +79,13 @@ class WavencApp(App):
                     yield Button("Rename", id="apply", variant="primary", disabled=True)
                     yield Button("View wave", id="row-wave")
                 yield DataTable(cursor_type="row")
+            with TabPane("Salt", id="salt-tab"):
+                yield self._panel("salt-info", "Salt")
+                with Horizontal():
+                    yield Button("New salt", id="new-salt")
+                    yield Button("Save to .env", id="save-salt", variant="primary", disabled=True)
+                    yield Button("Discard", id="discard-salt", disabled=True)
+                yield Checkbox("Use shared salt (legacy)", id="shared-salt")
         yield Static(id="status", markup=False)
         yield Footer()
 
@@ -96,7 +109,9 @@ class WavencApp(App):
 
     def on_mount(self) -> None:
         self.query_one(DataTable).add_columns("Old name", "New name")
-        self.say("NOT SECURE, experimental. Enter a key to start.")
+        self.show_salt_info()
+        self.show_salt_source()
+        self.say(self.notice or "Experimental. Enter a key to start.")
 
     def say(self, message: object, error: bool = False) -> None:
         self.query_one("#status", Static).set_class(error, "error").update(str(message))
@@ -104,15 +119,88 @@ class WavencApp(App):
     def field(self, id: str) -> str:
         return self.query_one(f"#{id}", Input).value
 
+    # --- Salt ---
+
+    def salt(self) -> bytes:
+        """The salt to use now: the shared one only if it was chosen."""
+        if self.query_one("#shared-salt", Checkbox).value:
+            return SHARED_SALT
+        if not self.field("salt").strip():
+            raise WavencError("Enter a salt, or choose the shared one on the Salt tab.")
+        return parse_salt(self.field("salt"))
+
+    def show_salt_source(self) -> None:
+        shared = self.query_one("#shared-salt", Checkbox).value
+        try:
+            source = "shared (legacy)" if shared else self.salt_labels.get(self.salt(), "typed here")
+        except WavencError:
+            source = "not usable"
+        field = self.query_one("#salt", Input)
+        field.border_title = f"Salt: {source}"
+        field.disabled = shared
+
+    def show_salt_info(self, message: object = "", error: bool = False) -> None:
+        self.query_one("#save-salt", Button).disabled = not self.new_salt
+        self.query_one("#discard-salt", Button).disabled = not self.new_salt
+        self.query_one("#salt-info", Static).set_class(error, "error").update(str(message) or (
+            f"Your own salt file is {user_salt_path()}. New salt makes a separate one for this folder. "
+            "The shared salt is only for names made without a private one."
+        ))
+
+    @on(Button.Pressed, "#new-salt")
+    def offer_new_salt(self) -> None:
+        env = Path(".env").resolve()
+        self.new_salt = b""
+        try:
+            if os.environ.get(SALT_NAME):
+                raise WavencError(f"{SALT_NAME} is set and would be used instead of .env. Unset it first.")
+            check_env_has_no_salt(env)
+        except (WavencError, OSError) as e:
+            self.show_salt_info(e, error=True)
+            return
+        self.new_salt = secrets.token_bytes(SALT_BYTES)
+        self.show_salt_info(
+            f"New salt ready, not in use yet. Save it to {env}? It is used whenever you start wavenc in that "
+            "folder. Names hidden with another salt still need that one." + self.git_warning(env)
+        )
+
+    @on(Button.Pressed, "#discard-salt")
+    def discard_new_salt(self) -> None:
+        self.new_salt = b""
+        self.show_salt_info()
+
+    @on(Button.Pressed, "#save-salt")
+    def save_new_salt(self) -> None:
+        env, salt, self.new_salt = Path(".env").resolve(), self.new_salt, b""
+        if not salt:
+            return
+        try:
+            append_env_salt(env, salt)
+        except (WavencError, OSError) as e:
+            self.show_salt_info(e, error=True)
+            return
+        self.salt_labels[salt] = "from .env"
+        self.query_one("#shared-salt", Checkbox).value = False
+        self.query_one("#salt", Input).value = salt.hex()
+        self.show_salt_info(
+            f"Saved to {env} and in use. Back it up with your key: losing either loses your names." + self.git_warning(env)
+        )
+
+    @staticmethod
+    def git_warning(env: Path) -> str:
+        return "\nWarning: git does not ignore this file: add .env to .gitignore." if git_would_publish(env) else ""
+
     # --- Encrypt and Decrypt tabs: results follow the typing ---
 
     @on(Input.Changed, "#key, #salt")
+    @on(Checkbox.Changed, "#shared-salt")
     def key_changed(self) -> None:
         self.ready = None
+        self.show_salt_source()
         self.update_encrypt()
         self.update_decrypt()
         try:
-            self.prepare_key(self.field("key"), parse_salt(self.field("salt")))
+            self.prepare_key(self.field("key"), self.salt())
         except WavencError:
             self.workers.cancel_group(self, "key")  # the panels already show why
 
@@ -147,7 +235,7 @@ class WavencApp(App):
             problem = "Enter a key first."
         elif text:
             try:
-                salt = parse_salt(self.field("salt"))
+                salt = self.salt()
                 if (key, salt) != self.ready:
                     self.query_one(output, Static).set_class(False, "error").update("Preparing the key...")
                     return ""
@@ -187,7 +275,7 @@ class WavencApp(App):
             self.say("Enter a key first." if not key else "Enter a folder first.", error=True)
             return
         try:
-            salt = parse_salt(self.field("salt"))
+            salt = self.salt()
         except WavencError as e:
             self.say(e, error=True)
             return
@@ -205,7 +293,9 @@ class WavencApp(App):
         # If a setting changes meanwhile, this worker is cancelled at the await,
         # so an outdated plan can never reach the Rename button.
         try:
-            plan, left = await asyncio.to_thread(plan_renames, root, recursive, new_name)
+            plan, left = await asyncio.to_thread(
+                plan_renames, root, recursive, new_name, keep=(user_salt_path(),)
+            )
             exposed = [] if self.revealing else await asyncio.to_thread(unignored_env, root)
         except (WavencError, OSError) as e:
             self.say(e, error=True)
@@ -213,7 +303,7 @@ class WavencApp(App):
         self.set_plan(plan, root)
         message = f"{len(plan)} file(s) to rename. Nothing has changed yet." if plan else "No files to rename."
         if left:
-            message += f" Leaving {len(left)} .env alone."
+            message += f" Leaving {len(left)} salt file(s) alone."
         for path in exposed:
             message += f"\nWarning: git does not ignore {path}: add .env to .gitignore"
         self.say(message)

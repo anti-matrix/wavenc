@@ -12,6 +12,14 @@ export const FINGERPRINT_BYTES = 8;
 export const MAX_BYTES = 87;
 export const MIN_SALT_BYTES = 16;
 const NONE = new Uint8Array(0);
+const SHARED = "wavenc v0.4";
+
+/**
+ * The salt of v0.4, the same for everyone: only for names made without a private one.
+ * Too short to be a private salt, so the two can never be confused.
+ */
+export const SHARED_SALT = new TextEncoder().encode(SHARED);
+const isShared = (salt) => String.fromCharCode(...salt.slice(0, 12)) === SHARED;
 
 function utf8(text) {
   // TextEncoder replaces broken characters silently, so the original could not be recovered.
@@ -34,9 +42,9 @@ const uint16 = (i) => Uint8Array.of(i >> 8, i & 255);
 
 // --- Keyed values. The comment above _hash in core.py lists the exact bytes. ---
 
-/** Turn the typed key into 32 bytes. Slow on purpose. Without a salt, all users share one. */
-export function masterKey(key, salt = NONE) {
-  const fullSalt = salt.length ? join(utf8("wavenc v0.5|"), salt) : utf8("wavenc v0.4");
+/** Turn the typed key into 32 bytes. Slow on purpose. */
+export function masterKey(key, salt) {
+  const fullSalt = isShared(salt) ? salt : join(utf8("wavenc v0.5|"), salt);
   return scryptAsync(utf8(key), fullSalt, { N: 2 ** 15, r: 8, p: 1, dkLen: 32 });
 }
 
@@ -152,17 +160,23 @@ export function extensionContext(extension) {
   return utf8(extension.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
 }
 
-function checked({ context = NONE, salt = NONE } = {}) {
+function checked({ context = NONE, salt } = {}) {
   if (!(context instanceof Uint8Array)) throw new TypeError("context must be a Uint8Array");
+  if (salt === undefined || salt === null) {
+    throw new TypeError("salt is required: pass your own (16 or more random bytes), or SHARED_SALT for names made before 0.5.1");
+  }
   if (!(salt instanceof Uint8Array)) throw new TypeError("salt must be a Uint8Array");
   if (context.length > 255) throw new Error("context must be at most 255 bytes");
-  if (salt.length && salt.length < MIN_SALT_BYTES) throw new Error(`salt must be at least ${MIN_SALT_BYTES} bytes`);
+  if (salt.length < MIN_SALT_BYTES && !isShared(salt)) {
+    throw new Error(`salt must be at least ${MIN_SALT_BYTES} bytes, or SHARED_SALT for names made before 0.5.1`);
+  }
   return { context, salt };
 }
 
 /**
- * options.context: bytes the reader will also know, like the visible extension. Not stored.
- * options.salt: private random bytes, at least 16. decrypt() needs the same context and salt.
+ * options.salt: required. Private random bytes, at least 16, or SHARED_SALT for old names.
+ * options.context: bytes the reader will also know, like the visible extension.
+ * Neither is stored: decrypt() needs the same salt and context.
  */
 export async function encrypt(name, key, options) {
   const { context, salt } = checked(options);

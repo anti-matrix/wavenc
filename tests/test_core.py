@@ -13,10 +13,21 @@ from pathlib import Path
 
 import pytest
 
-from wavenc.core import _analyze, _synthesize, _fingerprint, _permutation, _phases, _turn, decrypt, encrypt, extension_context, looks_like_token, master_key, samples
+import wavenc
+from wavenc import SHARED_SALT, core
+from wavenc.core import _analyze, _synthesize, _fingerprint, _permutation, _phases, _turn, extension_context, looks_like_token, master_key, samples
 
 ROOT = Path(__file__).parent.parent
 KEY = "chave123"
+
+
+def encrypt(name, key, context=b"", salt=SHARED_SALT):
+    return core.encrypt(name, key, context, salt)
+
+
+def decrypt(token, key, context=b"", salt=SHARED_SALT):
+    return core.decrypt(token, key, context, salt)
+
 NAMES = [
     "report.pdf",
     "relatório final.pdf",
@@ -83,7 +94,7 @@ def test_vectors_file_is_not_empty():
 @pytest.mark.parametrize("v", VECTORS, ids=range(len(VECTORS)))
 def test_vectors(v):
     """The format is frozen. If this fails, hidden files can no longer be revealed: that needs a new version."""
-    data, context, salt = v["name"].encode(), bytes.fromhex(v.get("context_hex", "")), bytes.fromhex(v.get("salt_hex", ""))
+    data, context, salt = v["name"].encode(), bytes.fromhex(v.get("context_hex", "")), bytes.fromhex(v["salt_hex"]) if "salt_hex" in v else SHARED_SALT
     if "extension" in v:
         assert extension_context(v["extension"]) == context
     master = master_key(v["key"], salt)
@@ -109,7 +120,7 @@ def test_permutation_uses_every_slot_once(size):
 
 
 def test_same_token_in_a_fresh_process():
-    code = "from wavenc.core import encrypt; print(encrypt('report.pdf', 'chave123'))"
+    code = "from wavenc import *; print(encrypt('report.pdf', 'chave123', salt=SHARED_SALT))"
     env = {**os.environ, "PYTHONHASHSEED": "7"}
     run = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
     assert run.stdout.strip() == encrypt("report.pdf", KEY)
@@ -145,7 +156,7 @@ def test_subtracting_two_tokens_does_not_cancel_the_key():
 
 def test_shuffle_depends_on_the_name_not_only_its_length():
     """In v0.1 it depended only on key and length."""
-    master = master_key(KEY)
+    master = master_key(KEY, SHARED_SALT)
     orders = {tuple(_permutation(master, _fingerprint(f"IMG_{n}".encode(), master), 8)) for n in range(100)}
     assert len(orders) > 90
 
@@ -231,7 +242,7 @@ def test_samples_of_malformed_text_is_a_value_error(token):
 def test_guessing_a_key_is_slow():
     """Each guess costs one scrypt run: about 0.15 s and 32 MB, instead of a microsecond."""
     expected = hashlib.scrypt(b"chave123", salt=b"wavenc v0.4", n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
-    assert master_key("chave123") == expected
+    assert master_key("chave123", SHARED_SALT) == expected
 
 
 def test_the_slow_step_runs_once_per_key(monkeypatch):
@@ -268,7 +279,7 @@ def test_turning_back_undoes_turning_and_keeps_the_energy(size):
 
 def test_the_wave_does_not_show_the_scrambled_bytes_without_the_key():
     """The fingerprint is stored in harmonics 1 to 8, but only the right phases bring it back."""
-    master = master_key(KEY)
+    master = master_key(KEY, SHARED_SALT)
     for n in range(50):
         name = f"IMG_{n}"
         fingerprint = _fingerprint(name.encode(), master)
@@ -293,13 +304,13 @@ SALT = bytes(range(32))
 def test_context_and_salt_must_both_match():
     token = encrypt("report", KEY, b".pdf", SALT)
     assert decrypt(token, KEY, b".pdf", SALT) == "report"
-    for context, salt in [(b"", SALT), (b".txt", SALT), (b".pdf", b""), (b".pdf", SALT[::-1])]:
+    for context, salt in [(b"", SALT), (b".txt", SALT), (b".pdf", SHARED_SALT), (b".pdf", SALT[::-1])]:
         with pytest.raises(ValueError, match="cannot decode"):
             decrypt(token, KEY, context, salt)
 
 
 def test_context_cannot_be_confused_with_the_name_or_another_context():
-    master = master_key(KEY)
+    master = master_key(KEY, SHARED_SALT)
     inputs = [(b"abc", b""), (b"bc", b"a"), (b"c", b"ab"), (b"\x01abc", b""), (b"\x02abc", b""), (b"abc", b"\x01")]
     assert len({_fingerprint(name, master, context) for name, context in inputs}) == len(inputs)
 
@@ -309,12 +320,29 @@ def test_same_name_in_different_contexts_gives_unrelated_tokens():
     assert sum(a == b for a, b in zip(one, two)) <= 1
 
 
-def test_limits_of_context_and_salt():
+def test_limit_of_context():
     assert decrypt(encrypt("a", KEY, b"c" * 255), KEY, b"c" * 255) == "a"
-    with pytest.raises(ValueError, match="255 bytes"):
-        encrypt("a", KEY, b"c" * 256)
-    with pytest.raises(ValueError, match="16 bytes"):
-        encrypt("a", KEY, b"", b"s" * 15)
+    for call in (encrypt, decrypt):
+        with pytest.raises(ValueError, match="255 bytes"):
+            call(encrypt("a", KEY), KEY, b"c" * 256)
+
+
+@pytest.mark.parametrize("function", [core.encrypt, core.decrypt])
+def test_salt_is_required(function):
+    token = encrypt("a", KEY)
+    for call in (lambda: function(token, KEY), lambda: function(token, KEY, b".pdf"), lambda: function(token, KEY, salt=None)):
+        with pytest.raises(TypeError, match="SHARED_SALT"):
+            call()
+    with pytest.raises(TypeError, match="bytes"):
+        function(token, KEY, salt="ab" * 32)
+    for short in (b"", b"s" * 15):  # an empty salt must never quietly mean the shared one
+        with pytest.raises(ValueError, match="16 bytes.*SHARED_SALT"):
+            function(token, KEY, salt=short)
+
+
+def test_shared_salt_is_the_one_from_v04_and_cannot_be_a_private_one():
+    assert wavenc.SHARED_SALT == b"wavenc v0.4"
+    assert len(SHARED_SALT) < core.MIN_SALT_BYTES
 
 
 def test_salt_goes_into_scrypt_under_its_own_label():

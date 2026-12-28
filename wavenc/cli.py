@@ -7,11 +7,11 @@ from pathlib import Path
 from . import plot
 from .core import encrypt
 from .files import UnknownName, WavencError, hidden_name, plan_renames, rename_all, revealed_name, unignored_env
-from .keys import SALT_NAME, read_key, read_salt
+from .keys import SALT_BYTES, SALT_NAME, Salt, created_message, read_key, read_salt, user_salt_path
 
 
 def _rename_command(args, new_name) -> None:
-    keep = tuple(p for p in (args.key_file, args.salt_file) if p)
+    keep = tuple(p for p in (args.key_file, args.salt_file, user_salt_path()) if p)
     skip_unknown = args.command == "reveal" and args.skip_unknown
     try:
         plan, left = plan_renames(args.dir, args.recursive, new_name, skip_unknown, keep)
@@ -33,8 +33,14 @@ def _run_tui() -> None:
         from .tui import WavencApp
     except ImportError as e:
         raise WavencError(f"the TUI needs textual: pip install textual ({e})") from None
-    # A bad salt stops here: opening with an empty field would quietly use the shared one.
-    WavencApp(salt=read_salt(None)[0].hex()).run()
+    salt = _announced(read_salt(None, create=True))
+    WavencApp(salt, notice=created_message(salt)).run()
+
+
+def _announced(salt: Salt) -> Salt:
+    if salt.created:
+        print(created_message(salt), file=sys.stderr)
+    return salt
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -65,6 +71,7 @@ def _parser() -> argparse.ArgumentParser:
         sub.add_argument("key", nargs="?", help="visible in shell history: better leave it out and be asked")
         sub.add_argument("--key-file", type=Path, metavar="PATH", help="read the key from the first line of a file")
         sub.add_argument("--salt-file", type=Path, metavar="PATH", help="read the salt from a file")
+        sub.add_argument("--shared-salt", action="store_true", help="use the old salt that everyone shares, for older names")
     return parser
 
 
@@ -84,7 +91,7 @@ def _options_first(argv: list[str]) -> list[str]:
         if arg == "--":
             plain += rest
             break
-        if arg in ("-h", "--help") or arg.startswith(("--key", "--salt") if command in ("enc", "dec", "plot") else "-"):
+        if arg in ("-h", "--help") or arg.startswith(("--key", "--salt", "--shared") if command in ("enc", "dec", "plot") else "-"):
             options.append(arg)
             if arg in ("--key-file", "--salt-file") and rest:
                 options.append(rest.pop(0))
@@ -100,7 +107,9 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(_options_first(argv or ["tui"]))
     try:
         if "key" in args:
-            salt, salt_source = read_salt(args.salt_file)
+            # Only commands that make new names may create a salt: for old names it would be the wrong one.
+            found = _announced(read_salt(args.salt_file, args.shared_salt, create=args.command in ("enc", "hide")))
+            salt = found.value
             args.key = read_key(args.key, args.key_file, confirm=args.command == "hide")
         if args.command == "enc":
             print(encrypt(args.name, args.key, salt=salt))
@@ -113,12 +122,12 @@ def main(argv: list[str] | None = None) -> int:
             print(secrets.token_urlsafe(16))  # 128 random bits
             print("Store this key somewhere safe: without it, hidden names cannot be recovered.", file=sys.stderr)
         elif args.command == "saltgen":
-            print(f"{SALT_NAME}={secrets.token_hex(32)}")
+            print(f"{SALT_NAME}={secrets.token_hex(SALT_BYTES)}")
             print("Back up this salt along with your key: losing either one loses the names.", file=sys.stderr)
         elif args.command == "tui":
             _run_tui()
         else:
-            print(f"wavenc: salt: {salt_source}", file=sys.stderr)
+            print(f"wavenc: salt: {found.source}", file=sys.stderr)
             if args.command == "hide":
                 for path in unignored_env(args.dir):
                     print(f"wavenc: warning: git does not ignore {path}: add .env to .gitignore", file=sys.stderr)

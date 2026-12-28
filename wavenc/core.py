@@ -25,20 +25,30 @@ import struct
 
 FINGERPRINT_BYTES = 8
 MIN_SALT_BYTES = 16
+# The salt of v0.4, the same for everyone: only for names made without a private one.
+# Too short to be a private salt, so the two can never be confused.
+SHARED_SALT = b"wavenc v0.4"
 MAX_BYTES = 87  # 87 + 8 = 95 samples -> 254-char token, under the 255-byte filename limit
 
 
+def _check_salt(salt: bytes | None) -> None:
+    if salt is None:
+        raise TypeError("salt is required: pass your own (16 or more random bytes), or SHARED_SALT for names made before 0.5.1")
+    if not isinstance(salt, bytes):
+        raise TypeError("salt must be bytes")
+    if len(salt) < MIN_SALT_BYTES and salt != SHARED_SALT:
+        raise ValueError(f"salt must be at least {MIN_SALT_BYTES} bytes, or SHARED_SALT for names made before 0.5.1")
+
+
 @functools.lru_cache(maxsize=8)  # slow once per key and salt, not once per name
-def master_key(key: str, salt: bytes = b"") -> bytes:
+def master_key(key: str, salt: bytes) -> bytes:
     """Turn the typed key into 32 bytes. Costs about 0.15 s and 32 MB per key tried.
 
-    Without a salt of their own, all users share one, so guesses prepared in
-    advance work against every one of them. A private salt stops that, and also
-    has to be known, in full, before any key can be tried.
+    A private salt makes guesses prepared in advance useless, and has to be
+    known, in full, before any key can be tried.
     """
-    if salt and len(salt) < MIN_SALT_BYTES:
-        raise ValueError(f"salt must be at least {MIN_SALT_BYTES} bytes")
-    full_salt = b"wavenc v0.5|" + salt if salt else b"wavenc v0.4"
+    _check_salt(salt)
+    full_salt = salt if salt == SHARED_SALT else b"wavenc v0.5|" + salt
     return hashlib.scrypt(key.encode(), salt=full_salt, n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
 
 
@@ -59,11 +69,15 @@ def _hash(master: bytes, purpose: bytes, data: bytes) -> bytes:
     return hmac.digest(master, purpose + b"|" + data, hashlib.sha256)
 
 
+def _check_context(context: bytes) -> None:
+    if len(context) > 255:
+        raise ValueError("context must be at most 255 bytes")
+
+
 def _fingerprint(data: bytes, master: bytes, context: bytes = b"") -> bytes:
     if not context:
         return _hash(master, b"name", data)[:FINGERPRINT_BYTES]
-    if len(context) > 255:
-        raise ValueError("context must be at most 255 bytes")
+    _check_context(context)
     return _hash(master, b"context", bytes([len(context)]) + context + data)[:FINGERPRINT_BYTES]
 
 
@@ -153,11 +167,14 @@ def extension_context(extension: str) -> bytes:
     return extension.encode("utf-8").lower()
 
 
-def encrypt(name: str, key: str, context: bytes = b"", salt: bytes = b"") -> str:
-    """context is anything the reader will also know, like the visible extension.
+def encrypt(name: str, key: str, context: bytes = b"", salt: bytes | None = None) -> str:
+    """salt is required: private random bytes, or SHARED_SALT for old names.
 
-    It is not stored: decrypt() needs the same context and salt.
+    context is anything the reader will also know, like the visible extension.
+
+    Neither is stored: decrypt() needs the same context and salt.
     """
+    _check_salt(salt)
     data = name.encode("utf-8")
     n = len(data)
     if not 0 < n <= MAX_BYTES:
@@ -218,8 +235,11 @@ def looks_like_token(text: str) -> bool:
     return 0 < len(wave) - FINGERPRINT_BYTES <= MAX_BYTES and max(map(abs, _analyze(wave))) < 182
 
 
-def decrypt(token: str, key: str, context: bytes = b"", salt: bytes = b"") -> str:
+def decrypt(token: str, key: str, context: bytes = b"", salt: bytes | None = None) -> str:
     """Raises ValueError for a wrong key, context or salt, a damaged token, or text that is not a token."""
+    # Mistakes in the call, not in the token: say so instead of "cannot decode".
+    _check_salt(salt)
+    _check_context(context)
     try:
         master = master_key(key, salt)
         data, fingerprint = _unscramble(samples(token), master)
