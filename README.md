@@ -6,7 +6,7 @@ Hides filenames inside standing waves.
 > but don't make it the only thing protecting something important.
 
 ```
-relatório final.pdf  →  AKMAvQFT_4gB2_y9AAYDlAKPACYAYQCj_O_8PAFZ_fEAnv4k_N4CPQBzAs79WAE8_tsCeAEm_fI
+relatório final.pdf  →  AEf-jQJb__f-Vf-y-84Az_7YBIwBQwCB_UgCCf7-_WwEivv2_FsAk_4e_OX_KAIR_yj85QAw_vE
 ```
 
 ## How it works
@@ -23,21 +23,27 @@ encrypted name is the shape of the resulting string.
 3. **Scramble.** The key and the fingerprint together produce a stream of shifts and a
    shuffle. Each byte of the name is shifted, then moved to another position. Every
    name has its own fingerprint, so similar names come out completely different.
-4. **Make the wave.** The fingerprint sets harmonics 1 to 8 and the scrambled bytes set
-   the rest, with amplitudes aₙ from −128 to 127:
+4. **Mix in secret phases.** The fingerprint and the scrambled bytes become harmonic
+   amplitudes from −128 to 127. Each pair of neighbours (a, b) is rotated by a secret angle t:
+
+   (a·cos t − b·sin t, a·sin t + b·cos t)
+
+5. **Make the wave.** The mixed amplitudes aₙ shape the string, with the fingerprint in
+   harmonics 1 to 8 and the name in the rest:
 
    y(x) = Σ aₙ · sin(nπx / (L+1))
 
-5. **Sample it** at L points, one per harmonic, and write the samples as base64url text.
+6. **Sample it** at L points, one per harmonic, and write the samples as base64url text.
 
 **Decrypting** runs this backwards. A discrete sine transform splits the shape into its
-harmonics and recovers every amplitude exactly. The fingerprint and the key then undo
-the scrambling. Finally the result is encrypted again: if it doesn't give the very same
-token, the key is wrong or the token was changed, and you get an error.
+harmonics, the key turns the pairs back, and rounding recovers every byte exactly. The
+fingerprint and the key then undo the scrambling. Finally the result is encrypted again:
+if it doesn't give the very same token, the key is wrong or the token was changed, and you
+get an error.
 
-**Where the secrecy comes from:** steps 1 to 3. The wave is how the data is stored, not
-what protects it: anyone can read the amplitudes, but without the key they are only
-scrambled bytes.
+**Where the secrecy comes from:** steps 1 to 3. The secret phases make the wave itself depend
+on the key: without it you see only mixed amplitudes, not the scrambled bytes. That is the
+fun part of the experiment, not extra protection to rely on.
 
 ## Limits
 
@@ -53,10 +59,24 @@ Python 3.10+.
 ```
 pip install "wavenc[tui] @ git+https://github.com/anti-matrix/wavenc"
 
-wavenc                                  # terminal app
-wavenc enc "relatório final.pdf" mykey
-wavenc dec <token> mykey
-wavenc hide <folder> mykey --dry-run    # preview; remove --dry-run to rename
-wavenc reveal <folder> mykey
-wavenc plot <token>                     # save the wave as wave.png
+wavenc                             # terminal app
+wavenc keygen                      # print a strong random key
+wavenc enc "relatório final.pdf"
+wavenc dec <token>
+wavenc hide <folder> --dry-run     # preview; remove --dry-run to rename
+wavenc reveal <folder>
+wavenc plot <token>                # save the wave as wave.png
 ```
+
+The commands take the key from `--key-file PATH` (first line), then the `WAVENC_KEY`
+environment variable, then a hidden prompt. A key typed as a last argument still works, but
+it stays in your shell history. **If you lose the key, the names cannot be recovered.**
+
+**Upgrading:** v0.4 can't read tokens from v0.3 or older. Reveal your folders with the old
+version first, then upgrade and hide them again.
+
+## Other languages
+
+`tests/vectors.json` lists names and keys with the token each must produce, plus the
+intermediate values, to show where a port goes wrong. Any implementation must reproduce
+the file exactly.

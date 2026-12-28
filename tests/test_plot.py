@@ -51,7 +51,7 @@ def test_wave_function_describes_the_stored_wave():
     # Evaluate the text itself: "− 12·sin 3θ" -> "- 12*math.sin(3*t)"
     code = re.sub(r"·sin (\d+)θ", r"*math.sin(\1*t)", formula.removeprefix("y(x) = ").replace("−", "-"))
     for x, y in enumerate(samples(TOKEN), 1):
-        assert eval(code, {"math": math, "t": math.pi * x / END}) == pytest.approx(y, abs=0.2501)
+        assert eval(code, {"math": math, "t": math.pi * x / END}) == pytest.approx(y, abs=0.05 * END)  # shown with 1 decimal
 
 
 @pytest.mark.parametrize("token", ["", "abcd", "não"])

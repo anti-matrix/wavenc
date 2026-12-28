@@ -40,6 +40,13 @@ def test_dec_accepts_token_starting_with_dash(capsys):
     assert capsys.readouterr().out.strip() == name
 
 
+def test_name_and_key_may_start_with_a_dash(capsys):
+    assert run("enc", "-draft.txt", "-key") == 0
+    token = capsys.readouterr().out.strip()
+    assert run("dec", token, "-key") == 0
+    assert capsys.readouterr().out.strip() == "-draft.txt"
+
+
 @pytest.mark.parametrize("args", [("enc", "", KEY), ("dec", "abc", KEY)])
 def test_bad_input_is_an_error_message_not_a_traceback(args, capsys):
     assert run(*args) == 1
@@ -97,6 +104,17 @@ def test_two_files_with_the_same_target_abort(folder, capsys, monkeypatch):
     assert run("hide", folder, KEY, "--hide-ext") == 1
     assert "collision" in capsys.readouterr().err
     assert tree(folder) == before
+
+
+def test_targets_that_differ_only_by_case_never_overwrite(tmp_path, capsys, monkeypatch):
+    for name in ("one", "two"):
+        (tmp_path / name).write_text(name, "utf-8")
+    if not (tmp_path / "ONE").exists():
+        pytest.skip("this filesystem is case-sensitive, so the names do not collide")
+    monkeypatch.setattr(files, "encrypt", lambda name, key: "Token" if name == "one" else "tOKEN")
+    assert run("hide", tmp_path, KEY) == 1
+    assert "collision" in capsys.readouterr().err
+    assert tree(tmp_path) == {"one": "one", "two": "two"}
 
 
 @pytest.mark.parametrize("stem, reason", [("x" * 88, "87 bytes"), ("x" * 87, "255")])

@@ -1,4 +1,7 @@
+import ast
 import hashlib
+import json
+import math
 import os
 import random
 import re
@@ -8,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from wavenc.core import _analyze, _fingerprint, _permutation, decrypt, encrypt, master_key, samples
+from wavenc.core import _analyze, _synthesize, _fingerprint, _permutation, _phases, _turn, decrypt, encrypt, master_key, samples
 
 ROOT = Path(__file__).parent.parent
 KEY = "chave123"
@@ -66,13 +69,36 @@ def test_bad_length_is_rejected(name):
         encrypt(name, KEY)
 
 
-@pytest.mark.parametrize("name, token", [
-    ("a", "_7j_ywAzATr_WAAzAPgDnQFd"),
-    ("relatório final.pdf", "AKMAvQFT_4gB2_y9AAYDlAKPACYAYQCj_O_8PAFZ_fEAnv4k_N4CPQBzAs79WAE8_tsCeAEm_fI"),
-])
-def test_v03_format_is_frozen(name, token):
-    """If this fails, existing hidden files can no longer be revealed: that needs a new version."""
-    assert encrypt(name, "chave123") == token
+VECTORS = json.loads((ROOT / "tests" / "vectors.json").read_text("utf-8"))
+
+
+def test_vectors_file_is_not_empty():
+    assert len(VECTORS) >= 20
+
+
+@pytest.mark.parametrize("v", VECTORS, ids=range(len(VECTORS)))
+def test_vectors(v):
+    """The format is frozen. If this fails, hidden files can no longer be revealed: that needs a new version."""
+    data, master = v["name"].encode(), master_key(v["key"])
+    assert master.hex() == v["master_hex"]
+    fingerprint = _fingerprint(data, master)
+    assert fingerprint.hex() == v["fingerprint_hex"]
+    assert _permutation(master, fingerprint, len(data)) == v["order"]
+    assert _phases(master, b"", 4) + _phases(master, fingerprint, len(data) // 2) == v["phases"]
+    assert encrypt(v["name"], v["key"]) == v["token"]
+    assert decrypt(v["token"], v["key"]) == v["name"]
+
+
+def test_core_does_not_use_pythons_random_module():
+    """Its shuffle cannot be reproduced in other languages."""
+    tree = ast.parse((ROOT / "wavenc" / "core.py").read_text("utf-8"))
+    imports = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+    assert "random" not in {a.name for n in imports for a in n.names} | {getattr(n, "module", None) for n in imports}
+
+
+@pytest.mark.parametrize("size", [1, 2, 87])
+def test_permutation_uses_every_slot_once(size):
+    assert sorted(_permutation(b"m" * 32, b"f" * 8, size)) == list(range(size))
 
 
 def test_same_token_in_a_fresh_process():
@@ -141,7 +167,7 @@ def test_any_changed_character_is_rejected():
         for new in "Aa0-_":
             if new != old:
                 assert_rejected(token[:i] + new + token[i + 1:], KEY)
-    for changed in (token + "=", token + "A", token + "!", token[:-1], token[1:], " " + token):
+    for changed in (token + "=", token + "A", token + "!", token[:-1], token[1:], token[:-3], token[3:], " " + token):
         assert_rejected(changed, KEY)
 
 
@@ -153,7 +179,7 @@ def test_samples_of_malformed_text_is_a_value_error(token):
 
 def test_guessing_a_key_is_slow():
     """Each guess costs one scrypt run: about 0.15 s and 32 MB, instead of a microsecond."""
-    expected = hashlib.scrypt(b"chave123", salt=b"wavenc v0.3", n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
+    expected = hashlib.scrypt(b"chave123", salt=b"wavenc v0.4", n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
     assert master_key("chave123") == expected
 
 
@@ -166,8 +192,43 @@ def test_the_slow_step_runs_once_per_key(monkeypatch):
     assert len(runs) == 1
 
 
-def test_v02_tokens_are_rejected_not_misread():
-    assert_rejected("AJj-7P7Y__v-7ACA_p8AGgK3", "chave123")
+def test_largest_possible_waves_survive_rounding_to_16_bits():
+    """Every amplitude at its limit, signs chosen to pile up at each point of the string in turn."""
+    L, rng = 95, random.Random(1)
+    for j in range(1, L + 1):
+        phases = [rng.randrange(65536) for _ in range(L // 2)]
+        pull = _turn([math.sin(n * math.pi * j / (L + 1)) for n in range(1, L + 1)], phases, -1)
+        amps = [-128 if s < 0 else 127 for s in pull]
+        for a in (amps, [-1 - x for x in amps]):
+            stored = [round(2 * y) for y in _synthesize(_turn(a, phases, 1))]
+            assert max(map(abs, stored)) < 2**15
+            assert [round(x) for x in _turn(_analyze([q / 2 for q in stored]), phases, -1)] == a
+
+
+@pytest.mark.parametrize("size", [1, 2, 7, 8])
+def test_turning_back_undoes_turning_and_keeps_the_energy(size):
+    amps, phases = [100, -128, 3, 127, 0, -1, 55, 9][:size], [1, 16384, 40000, 65535][: size // 2]
+    turned = _turn(amps, phases, 1)
+    assert _turn(turned, phases, -1) == pytest.approx(amps)
+    assert sum(a * a for a in turned) == pytest.approx(sum(a * a for a in amps))
+    if size >= 4:
+        assert turned[2:4] == pytest.approx([-127, 3])  # 16384 is a quarter turn
+
+
+def test_the_wave_does_not_show_the_scrambled_bytes_without_the_key():
+    """The fingerprint is stored in harmonics 1 to 8, but only the right phases bring it back."""
+    master = master_key(KEY)
+    for n in range(50):
+        name = f"IMG_{n}"
+        fingerprint = _fingerprint(name.encode(), master)
+        seen = _analyze(samples(encrypt(name, KEY)))[:8]
+        assert [round(a) + 128 for a in seen] != list(fingerprint)
+        assert bytes(round(a) + 128 for a in _turn(seen, _phases(master, b"", 4), -1)) == fingerprint
+
+
+@pytest.mark.parametrize("token", ["AJj-7P7Y__v-7ACA_p8AGgK3", "_7j_ywAzATr_WAAzAPgDnQFd"])
+def test_v02_and_v03_tokens_are_rejected_not_misread(token):
+    assert_rejected(token, "chave123")
 
 
 @pytest.mark.parametrize("key", ["", "clé 🔑", "k" * 1000])

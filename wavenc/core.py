@@ -7,7 +7,10 @@ amplitudes, and the token is the string's shape sampled at L points:
     harmonics 1..8   a fingerprint of the name, made with the key
     harmonics 9..L   the bytes of the name, shifted and shuffled
 
-The shifts and the shuffle come from the key AND the fingerprint, so every
+Neighbouring harmonics are then mixed in pairs by secret phase angles, so the
+wave alone does not show those bytes.
+
+The shifts, the shuffle and the phases come from the key AND the fingerprint, so every
 name gets its own. Same name + same key still gives the same token.
 
 The key is first stretched with scrypt, which is slow on purpose, to make
@@ -18,7 +21,6 @@ import functools
 import hashlib
 import hmac
 import math
-import random
 import struct
 
 FINGERPRINT_BYTES = 8
@@ -33,9 +35,21 @@ def master_key(key: str) -> bytes:
     So guesses prepared in advance work against every user: short or common
     keys stay weak. It also names the format, which keeps versions apart.
     """
-    return hashlib.scrypt(key.encode(), salt=b"wavenc v0.3", n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
+    return hashlib.scrypt(key.encode(), salt=b"wavenc v0.4", n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
 
 
+# Every keyed value is HMAC-SHA256(master, purpose + b"|" + data). Exact bytes, for
+# ports to other languages (tests/vectors.json has the intermediate values):
+#
+#   fingerprint         b"name|"    + the name in UTF-8                 first 8 bytes
+#   keystream block k   b"stream|"  + fingerprint + k as 1 byte         blocks joined, first n bytes
+#   shuffle rank i      b"shuffle|" + fingerprint + i as 2 bytes, big-endian
+#   fingerprint phase i b"phase|"   + i as 2 bytes, big-endian          first 2 bytes, big-endian
+#   name phase i        b"phase|"   + fingerprint + i as 2 bytes, b.e.  first 2 bytes, big-endian
+#
+# with k and i counting from 0, and n the length of the name in bytes. Phase i
+# turns the pair (2i, 2i+1) of its own part: there are 4 for the fingerprint
+# (from the key alone, since it has to be read first) and n // 2 for the name.
 def _hash(master: bytes, purpose: bytes, data: bytes) -> bytes:
     return hmac.digest(master, purpose + b"|" + data, hashlib.sha256)
 
@@ -54,10 +68,40 @@ def _keystream(master: bytes, fingerprint: bytes, n: int) -> bytes:
 
 
 def _permutation(master: bytes, fingerprint: bytes, n: int) -> list[int]:
-    """Byte i of the name goes to slot order[i], which is harmonic 8 + order[i] + 1."""
-    order = list(range(n))
-    random.Random(_hash(master, b"shuffle", fingerprint)).shuffle(order)
+    """Byte i of the name goes to slot order[i], which is harmonic 8 + order[i] + 1.
+
+    Each position is ranked by its own HMAC. Sorting the ranks as byte strings
+    gives a keyed permutation that any language can reproduce exactly.
+    """
+    ranks = [_hash(master, b"shuffle", fingerprint + i.to_bytes(2, "big")) for i in range(n)]
+    order = [0] * n
+    for slot, i in enumerate(sorted(range(n), key=lambda i: ranks[i])):
+        order[i] = slot
     return order
+
+
+def _phases(master: bytes, fingerprint: bytes, count: int) -> list[int]:
+    """Secret angles in steps of 1/65536 of a full turn: whole numbers, so ports can compare them exactly."""
+    return [
+        int.from_bytes(_hash(master, b"phase", fingerprint + i.to_bytes(2, "big"))[:2], "big")
+        for i in range(count)
+    ]
+
+
+def _turn(amps: list, phases: list[int], direction: int) -> list[float]:
+    """Rotate each pair of amplitudes (a, b) by its angle t; direction -1 undoes +1.
+
+        (a, b)  ->  (a*cos t - b*sin t,  a*sin t + b*cos t)
+
+    An odd amplitude left over at the end stays as it is.
+    """
+    out = list(amps)
+    for i, phase in enumerate(phases):
+        t = direction * 2 * math.pi * phase / 65536
+        a, b = amps[2 * i], amps[2 * i + 1]
+        out[2 * i] = a * math.cos(t) - b * math.sin(t)
+        out[2 * i + 1] = a * math.sin(t) + b * math.cos(t)
+    return out
 
 
 def _synthesize(amps: list[int]) -> list[float]:
@@ -103,14 +147,22 @@ def encrypt(name: str, key: str) -> str:
     body = [0] * n
     for i, byte in enumerate(data):
         body[order[i]] = (byte + ks[i]) % 256  # shift on the 256-step circle
-    amps = [b - 128 for b in [*fingerprint, *body]]  # center on 0
+
+    # Bytes centered on 0 become amplitudes, then each pair is turned by its phase.
+    amps = _turn([b - 128 for b in fingerprint], _phases(master, b"", FINGERPRINT_BYTES // 2), 1)
+    amps += _turn([b - 128 for b in body], _phases(master, fingerprint, n // 2), 1)
 
     # Why x2: storing round(2*y) puts each sample within 1/4 of its true value.
-    # Analysis turns that into an amplitude error of at most
-    #     2/(L+1) * 1/4 * sum_j |sin(n*pi*j/(L+1))|  <  2 * 1/4 * 2/pi  ~  0.32
-    # which is below 1/2, so round() recovers every integer amplitude exactly.
-    # (With x1 the bound would be 0.64: no guarantee.)
-    # It also fits int16: |2*y| < 2 * 128 * 96 * 2/pi ~ 15,700.
+    # Decoding (analysis, then turning back) multiplies the samples by rows of
+    # length sqrt(2/(L+1)): the analysis rows are orthogonal with that length, and
+    # turning a pair of them keeps it. So by Cauchy-Schwarz each amplitude is off by at most
+    #     1/4 * sum|row|  <=  1/4 * sqrt(L) * sqrt(2/(L+1))  <  sqrt(2)/4  ~  0.354
+    # which is below 1/2, so round() recovers every byte exactly.
+    # (With x1 the bound would be 0.71: no guarantee.)
+    # Languages' sin and cos differ in the last digits (samples by about 1e-12), so a
+    # port may round a sample differently about once in a billion names.
+    # It also fits int16. Turning keeps sum(a^2) <= 128^2 * L, so for L <= 95
+    #     |2*y|  <=  2 * 128 * sqrt(L) * sqrt((L+1)/2)  <  17,300.
     q = [round(2 * y) for y in _synthesize(amps)]
     return base64.urlsafe_b64encode(struct.pack(f">{len(q)}h", *q)).decode().rstrip("=")
 
@@ -125,10 +177,15 @@ def samples(token: str) -> list[float]:
 
 def _unscramble(token: str, key: str) -> str:
     """Undo encrypt() without checking the result: a wrong key gives garbage or an error."""
-    stored = [round(a) + 128 for a in _analyze(samples(token))]
-    fingerprint, body = bytes(stored[:FINGERPRINT_BYTES]), stored[FINGERPRINT_BYTES:]
-    n = len(body)
+    amps = _analyze(samples(token))
+    if len(amps) <= FINGERPRINT_BYTES:
+        raise ValueError("too short to hold a name")
+    head, tail = amps[:FINGERPRINT_BYTES], amps[FINGERPRINT_BYTES:]
+    n = len(tail)
     master = master_key(key)
+    head = _turn(head, _phases(master, b"", FINGERPRINT_BYTES // 2), -1)
+    fingerprint = bytes(round(a) + 128 for a in head)  # ValueError if outside 0..255
+    body = [round(a) + 128 for a in _turn(tail, _phases(master, fingerprint, n // 2), -1)]
     ks = _keystream(master, fingerprint, n)
     order = _permutation(master, fingerprint, n)
     return bytes((body[order[i]] - ks[i]) % 256 for i in range(n)).decode("utf-8")

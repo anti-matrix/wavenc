@@ -28,10 +28,11 @@ def string_curve(wave: list[float], steps: int = 16) -> tuple[list[float], list[
 def wave_function(token: str) -> str:
     """The wave written out as a formula, or "" if the text is not a token.
 
-    The amplitudes come straight from the samples: no key needed.
+    No key needed, but these are the amplitudes after mixing by the secret
+    phases, not the bytes of the name. Rounded to 1 decimal.
     """
     try:
-        amps = [round(a) for a in _analyze(samples(token))]
+        amps = [round(a, 1) for a in _analyze(samples(token))]
     except ValueError:
         return ""
     if not amps:
