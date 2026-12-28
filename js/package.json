@@ -1,0 +1,12 @@
+{
+  "name": "wavenc",
+  "version": "0.4.1",
+  "private": true,
+  "description": "Experimental filename obfuscation that stores data inside standing waves",
+  "type": "module",
+  "exports": "./src/index.js",
+  "files": ["src"],
+  "engines": { "node": ">=20.19.0" },
+  "scripts": { "test": "node --test" },
+  "dependencies": { "@noble/hashes": "^2.5.1" }
+}

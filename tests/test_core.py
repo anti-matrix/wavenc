@@ -1,10 +1,12 @@
 import ast
+import base64
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -161,14 +163,58 @@ def test_wrong_key_is_rejected(fast_keys):
             assert_rejected(token, f"wrong{n}")
 
 
-def test_any_changed_character_is_rejected():
+def nudged(token, changes):
+    """The same token with some of its stored 16-bit samples changed: {index: amount}."""
+    q = [round(2 * y) for y in samples(token)]
+    for i, by in changes.items():
+        q[i] += by
+    return base64.urlsafe_b64encode(struct.pack(f">{len(q)}h", *q)).decode().rstrip("=")
+
+
+@pytest.mark.parametrize("name", ["a", "ab", "relatório final.pdf", "x" * 87])
+def test_any_one_sample_may_be_off_by_one(name):
+    """Languages' sin and cos differ slightly, so another program may round a sample the other way."""
+    token = encrypt(name, KEY)
+    for i in range(len(samples(token))):
+        for by in (1, -1):
+            other = nudged(token, {i: by})
+            assert other != token
+            assert decrypt(other, KEY) == name
+
+
+def test_a_long_token_survives_every_sample_being_off_by_one():
+    name, rng = "x" * 87, random.Random(5)
+    token = encrypt(name, KEY)
+    for _ in range(50):
+        assert decrypt(nudged(token, {i: rng.choice((1, -1)) for i in range(95)}), KEY) == name
+
+
+def test_a_changed_token_gives_the_right_name_or_an_error_never_another_name():
     token = encrypt("report.pdf", KEY)
+    rejected = 0
     for i, old in enumerate(token):
         for new in "Aa0-_":
-            if new != old:
-                assert_rejected(token[:i] + new + token[i + 1:], KEY)
-    for changed in (token + "=", token + "A", token + "!", token[:-1], token[1:], token[:-3], token[3:], " " + token):
-        assert_rejected(changed, KEY)
+            try:
+                assert decrypt(token[:i] + new + token[i + 1:], KEY) == "report.pdf"
+            except ValueError:
+                rejected += 1
+    assert rejected > len(token)  # most changes are far more than a rounding difference
+
+
+def test_text_must_be_exactly_a_token():
+    """Python's base64 skips characters it does not know, which would accept these."""
+    token = encrypt("ab", KEY)  # 10 samples, 20 bytes: the last character has 2 unused bits
+    assert len(token) % 4 == 3
+    last = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    unused_bit_set = token[:-1] + last[last.index(token[-1]) + 1]
+    for text in (token + "=", token + "!", " " + token, token + "\n", token[:5] + " " + token[5:], unused_bit_set,
+                 token[:-1], token[1:], token[:-3], token[3:], token + "A"):
+        assert_rejected(text, KEY)
+
+
+def test_text_too_long_to_be_a_token_is_rejected():
+    assert_rejected("A" * 256, KEY)  # 96 samples
+    assert_rejected("A" * 400_000, KEY)  # at once, without analyzing the wave
 
 
 @pytest.mark.parametrize("token", ["abcd", "abcde"])

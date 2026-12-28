@@ -159,46 +159,51 @@ def encrypt(name: str, key: str) -> str:
     #     1/4 * sum|row|  <=  1/4 * sqrt(L) * sqrt(2/(L+1))  <  sqrt(2)/4  ~  0.354
     # which is below 1/2, so round() recovers every byte exactly.
     # (With x1 the bound would be 0.71: no guarantee.)
-    # Languages' sin and cos differ in the last digits (samples by about 1e-12), so a
-    # port may round a sample differently about once in a billion names.
+    # There is room to spare: any one sample may also be off by 1, adding at most
+    # sqrt(2)/(L+1). The tightest case is L = 9: 0.335 + 0.141 = 0.477, still under 1/2.
+    # So it does not matter that languages' sin and cos differ in the last digits and
+    # may, about once in a billion names, round a sample the other way.
     # It also fits int16. Turning keeps sum(a^2) <= 128^2 * L, so for L <= 95
     #     |2*y|  <=  2 * 128 * sqrt(L) * sqrt((L+1)/2)  <  17,300.
     q = [round(2 * y) for y in _synthesize(amps)]
-    return base64.urlsafe_b64encode(struct.pack(f">{len(q)}h", *q)).decode().rstrip("=")
+    return _to_text(struct.pack(f">{len(q)}h", *q))
+
+
+def _to_text(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
 def samples(token: str) -> list[float]:
     """The sampled wave: all the decoder ever sees."""
     raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
-    if len(raw) % 2:
-        raise ValueError("not a whole number of 16-bit samples")
+    # Python skips characters that are not base64. Writing the bytes out again catches them.
+    if len(raw) % 2 or _to_text(raw) != token:
+        raise ValueError("not base64url text of whole 16-bit samples")
     return [q / 2 for q in struct.unpack(f">{len(raw) // 2}h", raw)]
 
 
-def _unscramble(token: str, key: str) -> str:
-    """Undo encrypt() without checking the result: a wrong key gives garbage or an error."""
-    amps = _analyze(samples(token))
-    if len(amps) <= FINGERPRINT_BYTES:
-        raise ValueError("too short to hold a name")
+def decrypt(token: str, key: str) -> str:
+    """Raises ValueError for a wrong key, a damaged token, or text that is not a token."""
+    try:
+        data, fingerprint = _unscramble(samples(token), master_key(key))
+        # A wrong key or a damaged token would need a matching fingerprint: a 1 in 2^64 chance.
+        if hmac.compare_digest(_fingerprint(data, master_key(key)), fingerprint):
+            return data.decode("utf-8")
+    except ValueError:
+        pass
+    raise ValueError(f"cannot decode {token!r}: wrong key, or not a wavenc token")
+
+
+def _unscramble(wave: list[float], master: bytes) -> tuple[bytes, bytes]:
+    """Undo encrypt() without checking the result. Returns the name's bytes and the stored fingerprint."""
+    n = len(wave) - FINGERPRINT_BYTES
+    if not 0 < n <= MAX_BYTES:
+        raise ValueError("wrong number of samples")
+    amps = _analyze(wave)
     head, tail = amps[:FINGERPRINT_BYTES], amps[FINGERPRINT_BYTES:]
-    n = len(tail)
-    master = master_key(key)
     head = _turn(head, _phases(master, b"", FINGERPRINT_BYTES // 2), -1)
     fingerprint = bytes(round(a) + 128 for a in head)  # ValueError if outside 0..255
     body = [round(a) + 128 for a in _turn(tail, _phases(master, fingerprint, n // 2), -1)]
     ks = _keystream(master, fingerprint, n)
     order = _permutation(master, fingerprint, n)
-    return bytes((body[order[i]] - ks[i]) % 256 for i in range(n)).decode("utf-8")
-
-
-def decrypt(token: str, key: str) -> str:
-    """Raises ValueError for a wrong key, a changed token, or text that is not a token."""
-    try:
-        name = _unscramble(token, key)
-        # encrypt() is deterministic, so the right name and key rebuild this exact
-        # token. Garbage would need a matching fingerprint: a 1 in 2^64 chance.
-        if encrypt(name, key) == token:
-            return name
-    except ValueError:
-        pass
-    raise ValueError(f"cannot decode {token!r}: wrong key, or not a wavenc token")
+    return bytes((body[order[i]] - ks[i]) % 256 for i in range(n)), fingerprint

@@ -1,0 +1,203 @@
+/**
+ * Standing-wave cipher, format v0.4. Experimental.
+ *
+ * A port of wavenc/core.py, which explains the format and proves that decoding
+ * is exact. Must reproduce tests/vectors.json.
+ *
+ * Runs in Node and in browsers. Browsers offer Web Crypto only on https and localhost.
+ */
+import { scryptAsync } from "@noble/hashes/scrypt.js";
+
+export const FINGERPRINT_BYTES = 8;
+export const MAX_BYTES = 87;
+const NONE = new Uint8Array(0);
+
+function utf8(text) {
+  // TextEncoder replaces broken characters silently, so the original could not be recovered.
+  if (/\p{Surrogate}/u.test(text)) throw new Error("not valid text: it contains half a character");
+  return new TextEncoder().encode(text);
+}
+
+function join(...parts) {
+  const out = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+const range = (n) => Array.from({ length: n }, (_, i) => i);
+const uint16 = (i) => Uint8Array.of(i >> 8, i & 255);
+
+// --- Keyed values. The comment above _hash in core.py lists the exact bytes. ---
+
+/** Turn the typed key into 32 bytes. Slow on purpose. */
+export function masterKey(key) {
+  return scryptAsync(utf8(key), utf8("wavenc v0.4"), { N: 2 ** 15, r: 8, p: 1, dkLen: 32 });
+}
+
+export function importMaster(bytes) {
+  return crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+}
+
+const prepared = new Map(); // key -> promise of its master, for the last 8 keys
+
+function masterFor(key) {
+  let master = prepared.get(key);
+  if (!master) {
+    master = masterKey(key).then(importMaster);
+    prepared.set(key, master);
+    master.catch(() => prepared.delete(key));
+    if (prepared.size > 8) prepared.delete(prepared.keys().next().value);
+  }
+  return master;
+}
+
+async function hash(master, purpose, ...data) {
+  return new Uint8Array(await crypto.subtle.sign("HMAC", master, join(utf8(purpose + "|"), ...data)));
+}
+
+export async function fingerprintOf(master, data) {
+  return (await hash(master, "name", data)).slice(0, FINGERPRINT_BYTES);
+}
+
+async function keystream(master, fingerprint, n) {
+  const blocks = range(Math.ceil(n / 32)).map((k) => hash(master, "stream", fingerprint, Uint8Array.of(k)));
+  return join(...(await Promise.all(blocks))).slice(0, n);
+}
+
+/** Byte i of the name goes to slot order[i]. */
+export async function permutation(master, fingerprint, n) {
+  const ranks = await Promise.all(range(n).map((i) => hash(master, "shuffle", fingerprint, uint16(i))));
+  const order = new Array(n);
+  range(n)
+    .sort((a, b) => compareBytes(ranks[a], ranks[b]))
+    .forEach((i, slot) => (order[i] = slot));
+  return order;
+}
+
+function compareBytes(a, b) {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return 0;
+}
+
+/** Secret angles in steps of 1/65536 of a full turn. */
+export async function phases(master, fingerprint, count) {
+  const hashes = await Promise.all(range(count).map((i) => hash(master, "phase", fingerprint, uint16(i))));
+  return hashes.map((h) => h[0] * 256 + h[1]);
+}
+
+// --- The wave ---
+
+/** Rotate each pair of amplitudes by its angle; direction -1 undoes +1. */
+function turn(amps, angles, direction) {
+  const out = [...amps];
+  angles.forEach((phase, i) => {
+    const t = (direction * 2 * Math.PI * phase) / 65536;
+    const a = amps[2 * i];
+    const b = amps[2 * i + 1];
+    out[2 * i] = a * Math.cos(t) - b * Math.sin(t);
+    out[2 * i + 1] = a * Math.sin(t) + b * Math.cos(t);
+  });
+  return out;
+}
+
+/** out[j-1] = sum over n of values[n-1] * sin(n*pi*j / (L+1)): DST-I, its own inverse up to 2/(L+1). */
+function sineTransform(values) {
+  const L = values.length;
+  return range(L).map((j) =>
+    values.reduce((sum, v, n) => sum + v * Math.sin(((n + 1) * Math.PI * (j + 1)) / (L + 1)), 0),
+  );
+}
+
+// --- Text ---
+
+export function toText(raw) {
+  return btoa(String.fromCharCode(...raw)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+/** The sampled wave: all the decoder ever sees. Throws if the text is not a whole number of samples. */
+export function samples(token) {
+  const wave = readSamples(token);
+  if (!wave) throw new Error("not base64url text of whole 16-bit samples");
+  return wave;
+}
+
+function readSamples(token) {
+  if (!/^[A-Za-z0-9_-]*$/.test(token) || token.length % 4 === 1) return null;
+  const raw = Uint8Array.from(atob(token.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+  // Writing the last bytes out again catches unused bits that are not zero.
+  if (raw.length % 2 || toText(raw.slice(raw.length - (raw.length % 3))) !== lastGroup(token)) return null;
+  const view = new DataView(raw.buffer);
+  return range(raw.length / 2).map((i) => view.getInt16(2 * i) / 2);
+}
+
+const lastGroup = (token) => token.slice(token.length - (token.length % 4));
+
+// --- Encrypt and decrypt ---
+
+export async function encrypt(name, key) {
+  const data = utf8(name);
+  const n = data.length;
+  if (n < 1 || n > MAX_BYTES) throw new Error(`name must be 1 to ${MAX_BYTES} bytes in UTF-8, got ${n}`);
+  const master = await masterFor(key);
+  const fingerprint = await fingerprintOf(master, data);
+  const [shifts, order, headPhases, bodyPhases] = await Promise.all([
+    keystream(master, fingerprint, n),
+    permutation(master, fingerprint, n),
+    phases(master, NONE, FINGERPRINT_BYTES / 2),
+    phases(master, fingerprint, n >> 1),
+  ]);
+  const body = new Array(n);
+  data.forEach((byte, i) => (body[order[i]] = (byte + shifts[i]) % 256));
+
+  const center = (bytes) => Array.from(bytes, (b) => b - 128);
+  const wave = sineTransform([...turn(center(fingerprint), headPhases, 1), ...turn(center(body), bodyPhases, 1)]);
+  const raw = new DataView(new ArrayBuffer(2 * wave.length));
+  wave.forEach((y, i) => raw.setInt16(2 * i, Math.round(2 * y)));
+  return toText(new Uint8Array(raw.buffer));
+}
+
+/** Rejects for a wrong key, a damaged token, or text that is not a token. */
+export async function decrypt(token, key) {
+  const wave = readSamples(token);
+  const name = wave && (await unscramble(wave, await masterFor(key)));
+  if (typeof name !== "string") {
+    throw new Error(`cannot decode ${JSON.stringify(token)}: wrong key, or not a wavenc token`);
+  }
+  return name;
+}
+
+/** The name, or null if its fingerprint is not the one stored in the wave. */
+async function unscramble(wave, master) {
+  const n = wave.length - FINGERPRINT_BYTES;
+  if (n < 1 || n > MAX_BYTES) return null;
+  const amps = sineTransform(wave).map((a) => (a * 2) / (wave.length + 1));
+  const toBytes = (values) => values.map((a) => Math.round(a) + 128);
+
+  const headPhases = await phases(master, NONE, FINGERPRINT_BYTES / 2);
+  const head = toBytes(turn(amps.slice(0, FINGERPRINT_BYTES), headPhases, -1));
+  if (head.some((b) => b < 0 || b > 255)) return null;
+  const fingerprint = Uint8Array.from(head);
+
+  const [shifts, order, bodyPhases] = await Promise.all([
+    keystream(master, fingerprint, n),
+    permutation(master, fingerprint, n),
+    phases(master, fingerprint, n >> 1),
+  ]);
+  const body = toBytes(turn(amps.slice(FINGERPRINT_BYTES), bodyPhases, -1));
+  // Uint8Array wraps around at 256 in both directions, like Python's % 256.
+  const data = Uint8Array.from(order, (slot, i) => body[slot] - shifts[i]);
+
+  const expected = await fingerprintOf(master, data);
+  // Constant time: look at every byte before deciding.
+  const difference = expected.reduce((sum, b, i) => sum | (b ^ fingerprint[i]), 0);
+  if (difference !== 0) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  } catch {
+    return null;
+  }
+}

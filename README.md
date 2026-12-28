@@ -37,9 +37,9 @@ encrypted name is the shape of the resulting string.
 
 **Decrypting** runs this backwards. A discrete sine transform splits the shape into its
 harmonics, the key turns the pairs back, and rounding recovers every byte exactly. The
-fingerprint and the key then undo the scrambling. Finally the result is encrypted again:
-if it doesn't give the very same token, the key is wrong or the token was changed, and you
-get an error.
+fingerprint and the key then undo the scrambling. Finally the recovered name is fingerprinted
+again: if that doesn't match the stored fingerprint, the key is wrong or the token was
+damaged, and you get an error, never a wrong name.
 
 **Where the secrecy comes from:** steps 1 to 3. The secret phases make the wave itself depend
 on the key: without it you see only mixed amplitudes, not the scrambled bytes. That is the
@@ -49,6 +49,7 @@ fun part of the experiment, not extra protection to rely on.
 
 - The key matters most. Short or common keys can still be guessed.
 - The token shows how long the name is, and the same name with the same key always gives the same token.
+- A slightly altered token may still decode to the original name (never to a different one), so don't treat tokens as unique IDs if they come from outside.
 - Names can be up to 87 bytes, slightly less when the extension stays readable.
 - Only names are hidden, never the contents of files.
 
@@ -74,6 +75,19 @@ it stays in your shell history. **If you lose the key, the names cannot be recov
 
 **Upgrading:** v0.4 can't read tokens from v0.3 or older. Reveal your folders with the old
 version first, then upgrade and hide them again.
+
+## JavaScript
+
+`js/` holds a port for browsers and Node 20.19+. It is not on npm yet: run `npm install` in `js/`,
+then import it. Browsers need a bundler or an import map for `@noble/hashes`, and a page
+served over https or from localhost.
+
+```js
+import { encrypt, decrypt } from "./js/src/index.js";
+
+const token = await encrypt("relatório final.pdf", key);
+const name = await decrypt(token, key); // throws for a wrong key
+```
 
 ## Other languages
 

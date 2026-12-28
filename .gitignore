@@ -10,4 +10,5 @@ build/
 dist/
 .venv/
 venv/
+node_modules/
 /*.png
