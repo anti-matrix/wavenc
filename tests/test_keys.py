@@ -10,8 +10,7 @@ NAME = "relatório.pdf"
 
 
 @pytest.fixture(autouse=True)
-def no_ambient_key(monkeypatch):
-    monkeypatch.delenv("WAVENC_KEY", raising=False)
+def no_unexpected_prompt(monkeypatch):
     answer_prompt(monkeypatch)
 
 

@@ -1,1 +1,1 @@
-export { decrypt, encrypt, samples } from "./core.js";
+export { decrypt, encrypt, extensionContext, samples } from "./core.js";

@@ -1,5 +1,5 @@
 /**
- * Standing-wave cipher, format v0.4. Experimental.
+ * Standing-wave cipher. Experimental.
  *
  * A port of wavenc/core.py, which explains the format and proves that decoding
  * is exact. Must reproduce tests/vectors.json.
@@ -10,6 +10,7 @@ import { scryptAsync } from "@noble/hashes/scrypt.js";
 
 export const FINGERPRINT_BYTES = 8;
 export const MAX_BYTES = 87;
+export const MIN_SALT_BYTES = 16;
 const NONE = new Uint8Array(0);
 
 function utf8(text) {
@@ -33,23 +34,25 @@ const uint16 = (i) => Uint8Array.of(i >> 8, i & 255);
 
 // --- Keyed values. The comment above _hash in core.py lists the exact bytes. ---
 
-/** Turn the typed key into 32 bytes. Slow on purpose. */
-export function masterKey(key) {
-  return scryptAsync(utf8(key), utf8("wavenc v0.4"), { N: 2 ** 15, r: 8, p: 1, dkLen: 32 });
+/** Turn the typed key into 32 bytes. Slow on purpose. Without a salt, all users share one. */
+export function masterKey(key, salt = NONE) {
+  const fullSalt = salt.length ? join(utf8("wavenc v0.5|"), salt) : utf8("wavenc v0.4");
+  return scryptAsync(utf8(key), fullSalt, { N: 2 ** 15, r: 8, p: 1, dkLen: 32 });
 }
 
 export function importMaster(bytes) {
   return crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 }
 
-const prepared = new Map(); // key -> promise of its master, for the last 8 keys
+const prepared = new Map(); // salt and key -> promise of their master, for the last 8
 
-function masterFor(key) {
-  let master = prepared.get(key);
+async function masterFor(key, salt) {
+  const id = `${salt.join()}|${key}`;
+  let master = prepared.get(id);
   if (!master) {
-    master = masterKey(key).then(importMaster);
-    prepared.set(key, master);
-    master.catch(() => prepared.delete(key));
+    master = masterKey(key, salt).then(importMaster);
+    prepared.set(id, master);
+    master.catch(() => prepared.delete(id));
     if (prepared.size > 8) prepared.delete(prepared.keys().next().value);
   }
   return master;
@@ -59,8 +62,11 @@ async function hash(master, purpose, ...data) {
   return new Uint8Array(await crypto.subtle.sign("HMAC", master, join(utf8(purpose + "|"), ...data)));
 }
 
-export async function fingerprintOf(master, data) {
-  return (await hash(master, "name", data)).slice(0, FINGERPRINT_BYTES);
+export async function fingerprintOf(master, data, context = NONE) {
+  const full = context.length
+    ? hash(master, "context", Uint8Array.of(context.length), context, data)
+    : hash(master, "name", data);
+  return (await full).slice(0, FINGERPRINT_BYTES);
 }
 
 async function keystream(master, fingerprint, n) {
@@ -138,12 +144,33 @@ const lastGroup = (token) => token.slice(token.length - (token.length % 4));
 
 // --- Encrypt and decrypt ---
 
-export async function encrypt(name, key) {
+/**
+ * The context for a file whose extension stays readable, like ".jpg".
+ * Only A-Z are lowered, because lowering other letters varies between languages.
+ */
+export function extensionContext(extension) {
+  return utf8(extension.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
+}
+
+function checked({ context = NONE, salt = NONE } = {}) {
+  if (!(context instanceof Uint8Array)) throw new TypeError("context must be a Uint8Array");
+  if (!(salt instanceof Uint8Array)) throw new TypeError("salt must be a Uint8Array");
+  if (context.length > 255) throw new Error("context must be at most 255 bytes");
+  if (salt.length && salt.length < MIN_SALT_BYTES) throw new Error(`salt must be at least ${MIN_SALT_BYTES} bytes`);
+  return { context, salt };
+}
+
+/**
+ * options.context: bytes the reader will also know, like the visible extension. Not stored.
+ * options.salt: private random bytes, at least 16. decrypt() needs the same context and salt.
+ */
+export async function encrypt(name, key, options) {
+  const { context, salt } = checked(options);
   const data = utf8(name);
   const n = data.length;
   if (n < 1 || n > MAX_BYTES) throw new Error(`name must be 1 to ${MAX_BYTES} bytes in UTF-8, got ${n}`);
-  const master = await masterFor(key);
-  const fingerprint = await fingerprintOf(master, data);
+  const master = await masterFor(key, salt);
+  const fingerprint = await fingerprintOf(master, data, context);
   const [shifts, order, headPhases, bodyPhases] = await Promise.all([
     keystream(master, fingerprint, n),
     permutation(master, fingerprint, n),
@@ -160,18 +187,19 @@ export async function encrypt(name, key) {
   return toText(new Uint8Array(raw.buffer));
 }
 
-/** Rejects for a wrong key, a damaged token, or text that is not a token. */
-export async function decrypt(token, key) {
+/** Rejects for a wrong key, context or salt, a damaged token, or text that is not a token. */
+export async function decrypt(token, key, options) {
+  const { context, salt } = checked(options);
   const wave = readSamples(token);
-  const name = wave && (await unscramble(wave, await masterFor(key)));
+  const name = wave && (await unscramble(wave, await masterFor(key, salt), context));
   if (typeof name !== "string") {
-    throw new Error(`cannot decode ${JSON.stringify(token)}: wrong key, or not a wavenc token`);
+    throw new Error(`cannot decode ${JSON.stringify(token)}: wrong key or salt, or not a wavenc token`);
   }
   return name;
 }
 
 /** The name, or null if its fingerprint is not the one stored in the wave. */
-async function unscramble(wave, master) {
+async function unscramble(wave, master, context) {
   const n = wave.length - FINGERPRINT_BYTES;
   if (n < 1 || n > MAX_BYTES) return null;
   const amps = sineTransform(wave).map((a) => (a * 2) / (wave.length + 1));
@@ -191,7 +219,7 @@ async function unscramble(wave, master) {
   // Uint8Array wraps around at 256 in both directions, like Python's % 256.
   const data = Uint8Array.from(order, (slot, i) => body[slot] - shifts[i]);
 
-  const expected = await fingerprintOf(master, data);
+  const expected = await fingerprintOf(master, data, context);
   // Constant time: look at every byte before deciding.
   const difference = expected.reduce((sum, b, i) => sum | (b ^ fingerprint[i]), 0);
   if (difference !== 0) return null;

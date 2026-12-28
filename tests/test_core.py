@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from wavenc.core import _analyze, _synthesize, _fingerprint, _permutation, _phases, _turn, decrypt, encrypt, master_key, samples
+from wavenc.core import _analyze, _synthesize, _fingerprint, _permutation, _phases, _turn, decrypt, encrypt, extension_context, looks_like_token, master_key, samples
 
 ROOT = Path(__file__).parent.parent
 KEY = "chave123"
@@ -76,19 +76,24 @@ VECTORS = json.loads((ROOT / "tests" / "vectors.json").read_text("utf-8"))
 
 def test_vectors_file_is_not_empty():
     assert len(VECTORS) >= 20
+    for field in ("context_hex", "salt_hex", "extension"):
+        assert any(field in v for v in VECTORS) and any(field not in v for v in VECTORS)
 
 
 @pytest.mark.parametrize("v", VECTORS, ids=range(len(VECTORS)))
 def test_vectors(v):
     """The format is frozen. If this fails, hidden files can no longer be revealed: that needs a new version."""
-    data, master = v["name"].encode(), master_key(v["key"])
+    data, context, salt = v["name"].encode(), bytes.fromhex(v.get("context_hex", "")), bytes.fromhex(v.get("salt_hex", ""))
+    if "extension" in v:
+        assert extension_context(v["extension"]) == context
+    master = master_key(v["key"], salt)
     assert master.hex() == v["master_hex"]
-    fingerprint = _fingerprint(data, master)
+    fingerprint = _fingerprint(data, master, context)
     assert fingerprint.hex() == v["fingerprint_hex"]
     assert _permutation(master, fingerprint, len(data)) == v["order"]
     assert _phases(master, b"", 4) + _phases(master, fingerprint, len(data) // 2) == v["phases"]
-    assert encrypt(v["name"], v["key"]) == v["token"]
-    assert decrypt(v["token"], v["key"]) == v["name"]
+    assert encrypt(v["name"], v["key"], context, salt) == v["token"]
+    assert decrypt(v["token"], v["key"], context, salt) == v["name"]
 
 
 def test_core_does_not_use_pythons_random_module():
@@ -280,3 +285,51 @@ def test_v02_and_v03_tokens_are_rejected_not_misread(token):
 @pytest.mark.parametrize("key", ["", "clé 🔑", "k" * 1000])
 def test_any_text_works_as_a_key(key):
     assert decrypt(encrypt("relatório.pdf", key), key) == "relatório.pdf"
+
+
+SALT = bytes(range(32))
+
+
+def test_context_and_salt_must_both_match():
+    token = encrypt("report", KEY, b".pdf", SALT)
+    assert decrypt(token, KEY, b".pdf", SALT) == "report"
+    for context, salt in [(b"", SALT), (b".txt", SALT), (b".pdf", b""), (b".pdf", SALT[::-1])]:
+        with pytest.raises(ValueError, match="cannot decode"):
+            decrypt(token, KEY, context, salt)
+
+
+def test_context_cannot_be_confused_with_the_name_or_another_context():
+    master = master_key(KEY)
+    inputs = [(b"abc", b""), (b"bc", b"a"), (b"c", b"ab"), (b"\x01abc", b""), (b"\x02abc", b""), (b"abc", b"\x01")]
+    assert len({_fingerprint(name, master, context) for name, context in inputs}) == len(inputs)
+
+
+def test_same_name_in_different_contexts_gives_unrelated_tokens():
+    one, two = (samples(encrypt("report", KEY, c)) for c in (b".txt", b".pdf"))
+    assert sum(a == b for a, b in zip(one, two)) <= 1
+
+
+def test_limits_of_context_and_salt():
+    assert decrypt(encrypt("a", KEY, b"c" * 255), KEY, b"c" * 255) == "a"
+    with pytest.raises(ValueError, match="255 bytes"):
+        encrypt("a", KEY, b"c" * 256)
+    with pytest.raises(ValueError, match="16 bytes"):
+        encrypt("a", KEY, b"", b"s" * 15)
+
+
+def test_salt_goes_into_scrypt_under_its_own_label():
+    options = dict(n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
+    assert master_key(KEY, SALT) == hashlib.scrypt(KEY.encode(), salt=b"wavenc v0.5|" + SALT, **options)
+
+
+def test_every_token_looks_like_one(fast_keys):
+    for size in range(1, 88):
+        for key in ("k1", "k2", "k3"):
+            assert looks_like_token(encrypt("x" * size, key))
+
+
+@pytest.mark.parametrize("text", ["", "README", "holiday photo", "my-holiday-pictures-2019", "a" * 24, "IMG_20260101_123456_HDR_",
+                                  "report_final_version_2_reviewed", "A" * 400, "não"])
+def test_ordinary_names_do_not_look_like_tokens(text):
+    """Some have a possible length and alphabet: only the size of the harmonics gives them away."""
+    assert not looks_like_token(text)

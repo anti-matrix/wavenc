@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { decrypt, encrypt, samples } from "../src/index.js";
+import { decrypt, encrypt, extensionContext, samples } from "../src/index.js";
 import { FINGERPRINT_BYTES, fingerprintOf, importMaster, masterKey, permutation, phases, toText } from "../src/core.js";
 
 const VECTORS = JSON.parse(readFileSync(new URL("../../tests/vectors.json", import.meta.url)));
 const KEY = "chave123";
 const NONE = new Uint8Array(0);
+const SALT = Uint8Array.from({ length: 32 }, (_, i) => i);
+const PDF = new TextEncoder().encode(".pdf");
+const unhex = (text = "") => Uint8Array.from(Buffer.from(text, "hex"));
 const hex = (bytes) => Buffer.from(bytes).toString("hex");
 const rejects = (token, key) => assert.rejects(decrypt(token, key), /cannot decode/, token);
 
@@ -19,15 +22,24 @@ function nudged(token, changes) {
   return toText(new Uint8Array(raw.buffer));
 }
 
-test("there are vectors to check", () => assert.ok(VECTORS.length >= 20));
+test("there are vectors to check, with and without context and salt", () => {
+  assert.ok(VECTORS.length >= 20);
+  for (const field of ["context_hex", "salt_hex", "extension"]) {
+    assert.ok(VECTORS.some((v) => field in v) && VECTORS.some((v) => !(field in v)));
+  }
+});
 
 for (const [i, v] of VECTORS.entries()) {
   test(`vector ${i}: ${v.name.slice(0, 30)}`, async () => {
     const data = new TextEncoder().encode(v.name);
-    const bytes = await masterKey(v.key);
+    const options = {};
+    if (v.context_hex) options.context = unhex(v.context_hex);
+    if (v.salt_hex) options.salt = unhex(v.salt_hex);
+    if ("extension" in v) assert.deepEqual(extensionContext(v.extension), options.context);
+    const bytes = await masterKey(v.key, options.salt);
     assert.equal(hex(bytes), v.master_hex);
     const master = await importMaster(bytes);
-    const fingerprint = await fingerprintOf(master, data);
+    const fingerprint = await fingerprintOf(master, data, options.context);
     assert.equal(hex(fingerprint), v.fingerprint_hex);
     const angles = [
       ...(await phases(master, NONE, FINGERPRINT_BYTES / 2)),
@@ -35,8 +47,8 @@ for (const [i, v] of VECTORS.entries()) {
     ];
     assert.deepEqual(angles, v.phases);
     assert.deepEqual(await permutation(master, fingerprint, data.length), v.order);
-    assert.equal(await encrypt(v.name, v.key), v.token);
-    assert.equal(await decrypt(v.token, v.key), v.name);
+    assert.equal(await encrypt(v.name, v.key, options), v.token);
+    assert.equal(await decrypt(v.token, v.key, options), v.name);
   });
 }
 
@@ -92,4 +104,33 @@ test("the slow key step runs once per key", async () => {
   const start = performance.now();
   for (let i = 0; i < 10; i++) await encrypt("a", "timed key");
   assert.ok(performance.now() - start < 100 * 10 / 2, "10 cached encryptions took as long as 5 scrypt runs");
+});
+
+test("context and salt must both match", async () => {
+  const token = await encrypt("report", KEY, { context: PDF, salt: SALT });
+  assert.equal(await decrypt(token, KEY, { context: PDF, salt: SALT }), "report");
+  for (const options of [undefined, { salt: SALT }, { context: PDF }, { context: PDF, salt: SALT.toReversed() }]) {
+    await assert.rejects(decrypt(token, KEY, options), /cannot decode/);
+  }
+});
+
+test("empty context and salt mean the same as none", async () => {
+  assert.equal(await encrypt("a", KEY, { context: NONE, salt: NONE }), await encrypt("a", KEY));
+});
+
+test("bad contexts and salts are errors, also when decrypting", async () => {
+  const token = await encrypt("a", KEY);
+  for (const run of [(o) => encrypt("a", KEY, o), (o) => decrypt(token, KEY, o)]) {
+    await assert.rejects(run({ context: new Uint8Array(256) }), /255 bytes/);
+    await assert.rejects(run({ salt: new Uint8Array(15) }), /16 bytes/);
+    await assert.rejects(run({ salt: "ab".repeat(32) }), /Uint8Array/);
+    await assert.rejects(run({ context: ".pdf" }), /Uint8Array/);
+  }
+});
+
+test("a salt changed after use is not mixed up with the old one", async () => {
+  const salt = SALT.slice();
+  const before = await encrypt("a", KEY, { salt });
+  salt[0] ^= 1;
+  assert.notEqual(await encrypt("a", KEY, { salt }), before);
 });

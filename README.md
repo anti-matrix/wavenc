@@ -20,6 +20,7 @@ encrypted name is the shape of the resulting string.
 1. **Stretch the key.** scrypt turns your key into 32 bytes. It is slow on purpose
    (about 0.15 s), so guessing keys is expensive.
 2. **Fingerprint the name.** HMAC-SHA-256 of the name, made with the stretched key and cut to 8 bytes.
+   When the extension stays readable it is fingerprinted too, so `a.txt` and `a.pdf` get unrelated tokens.
 3. **Scramble.** The key and the fingerprint together produce a stream of shifts and a
    shuffle. Each byte of the name is shifted, then moved to another position. Every
    name has its own fingerprint, so similar names come out completely different.
@@ -53,6 +54,24 @@ fun part of the experiment, not extra protection to rely on.
 - Names can be up to 87 bytes, slightly less when the extension stays readable.
 - Only names are hidden, never the contents of files.
 
+## Salt
+
+The salt is random data mixed into the key before stretching. Without one of your own, you
+share the default with every other user, so guesses prepared in advance work against all of
+you. With one, those guesses are useless, and if you keep it private it is a second secret:
+your key can't even be guessed without it.
+
+```
+wavenc saltgen >> .env             # adds a WAVENC_SALT=... line
+```
+
+wavenc looks for a salt in `--salt-file PATH`, then the `WAVENC_SALT` environment variable,
+then a `.env` file in the folder you run it from. `hide` and `reveal` say which one they used.
+
+- **Back up the salt together with the key.** Losing either one loses the names.
+- Never commit `.env`. `hide` warns you if git would.
+- Names hidden without a salt can't be revealed with one. Reveal them before you add it.
+
 ## Use
 
 Python 3.10+.
@@ -65,7 +84,7 @@ wavenc keygen                      # print a strong random key
 wavenc enc "relatório final.pdf"
 wavenc dec <token>
 wavenc hide <folder> --dry-run     # preview; remove --dry-run to rename
-wavenc reveal <folder>
+wavenc reveal <folder>             # --skip-unknown if it also holds normal files
 wavenc plot <token>                # save the wave as wave.png
 ```
 
@@ -73,8 +92,12 @@ The commands take the key from `--key-file PATH` (first line), then the `WAVENC_
 environment variable, then a hidden prompt. A key typed as a last argument still works, but
 it stays in your shell history. **If you lose the key, the names cannot be recovered.**
 
-**Upgrading:** v0.4 can't read tokens from v0.3 or older. Reveal your folders with the old
-version first, then upgrade and hide them again.
+**Upgrading to v0.5:** names hidden by v0.4.1 with a readable extension can't be revealed by
+v0.5. Reveal those folders with v0.4.1 first, then upgrade and hide them again. Other v0.4
+tokens still work, as long as you don't set a salt. Tokens from v0.3 or older never do.
+
+If you change a hidden file's extension to a different one, like `.jpg` to `.png`, change it back
+before revealing it. Upper and lower case don't matter.
 
 ## JavaScript
 
@@ -89,8 +112,12 @@ const token = await encrypt("relatório final.pdf", key);
 const name = await decrypt(token, key); // throws for a wrong key
 ```
 
+Both take a third argument `{ context, salt }`, two optional `Uint8Array`s. For a file hidden
+with a readable extension, use `extensionContext(".pdf")` as the context.
+
 ## Other languages
 
-`tests/vectors.json` lists names and keys with the token each must produce, plus the
+`tests/vectors.json` lists names and keys, some with a salt or a context (and the `extension`
+it comes from), with the token each must produce, plus the
 intermediate values, to show where a port goes wrong. Any implementation must reproduce
 the file exactly.

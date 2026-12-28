@@ -1,14 +1,20 @@
 """Renaming files safely. Used by both the command line and the TUI."""
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
-from .core import decrypt, encrypt
+from .core import decrypt, encrypt, extension_context, looks_like_token
 
 MAX_FILENAME = 255
 
 
 class WavencError(Exception):
     """A problem to report to the user without a traceback."""
+
+
+class UnknownName(WavencError):
+    """A name that is not a token at all, as opposed to one that does not decode."""
 
 
 def _check_filename(name: str) -> None:
@@ -22,27 +28,62 @@ def _check_filename(name: str) -> None:
         raise WavencError(f"new name would exceed {MAX_FILENAME} bytes")
 
 
-def hidden_name(name: str, key: str, hide_ext: bool) -> str:
+def hidden_name(name: str, key: str, hide_ext: bool, salt: bytes = b"") -> str:
+    # The visible extension is the context, so a.txt and a.pdf get unrelated tokens.
     stem, ext = (name, "") if hide_ext else os.path.splitext(name)
-    return encrypt(stem, key) + ext
+    return encrypt(stem, key, extension_context(ext), salt) + ext
 
 
-def revealed_name(name: str, key: str) -> str:
+def revealed_name(name: str, key: str, salt: bytes = b"") -> str:
     # Tokens never contain a dot, so a missing extension needs no flag:
     # the whole original name is inside the token.
     token, ext = os.path.splitext(name)
-    return decrypt(token, key) + ext
+    if not looks_like_token(token):
+        raise UnknownName(f"cannot decode {name!r}: not a wavenc name")
+    try:
+        return decrypt(token, key, extension_context(ext), salt) + ext
+    except ValueError:
+        if ext and _decodes(token, key, salt):
+            raise WavencError(
+                f"{name!r} was hidden without its extension: either by wavenc 0.4.1 or older "
+                "(reveal it with that version), or the extension was added later"
+            ) from None
+        hint = ", or the extension was changed" if ext else ""
+        raise WavencError(f"cannot decode {name!r}: wrong key or salt{hint}") from None
 
 
-def plan_renames(folder: Path, recursive: bool, new_name) -> list[tuple[Path, Path]]:
-    """Work out every rename up front, so problems surface before anything changes."""
+def _decodes(token: str, key: str, salt: bytes) -> bool:
+    try:
+        decrypt(token, key, b"", salt)
+    except ValueError:
+        return False
+    return True
+
+
+def plan_renames(
+    folder: Path, recursive: bool, new_name, skip_unknown: bool = False, keep: tuple[Path, ...] = ()
+) -> tuple[list[tuple[Path, Path]], list[Path]]:
+    """Work out every rename up front, so problems surface before anything changes.
+
+    Returns (old and new paths, files left alone). Always left alone: .env and the
+    files in `keep`, because renaming the file that holds the salt or key would lose it.
+    """
     if not folder.is_dir():
         raise WavencError(f"{folder} is not a directory")
-    plan, taken = [], {}
+    kept = {p.resolve() for p in keep}
+    plan, left, taken = [], [], {}
     for src in sorted(p for p in folder.glob("**/*" if recursive else "*") if p.is_file()):
+        if src.name.lower() == ".env" or src.resolve() in kept:
+            left.append(src)
+            continue
         try:
             name = new_name(src.name)
             _check_filename(name)
+        except UnknownName as e:
+            if skip_unknown:
+                left.append(src)
+                continue
+            raise UnknownName(f"{src}: {e}") from e
         except (ValueError, WavencError) as e:
             raise WavencError(f"{src}: {e}") from e
         dst = src.with_name(name)
@@ -52,7 +93,20 @@ def plan_renames(folder: Path, recursive: bool, new_name) -> list[tuple[Path, Pa
         if other != src:
             raise WavencError(f"collision: {other} and {src} would both become {dst}")
         plan.append((src, dst))
-    return plan
+    return plan, left
+
+
+def unignored_env(folder: Path) -> list[Path]:
+    """The .env files, from this folder up to the root of its git repository, that git does not ignore."""
+    folder = folder.resolve()
+    chain = [folder, *folder.parents]
+    root = next((i for i, p in enumerate(chain) if (p / ".git").exists()), None)
+    if root is None or not shutil.which("git"):
+        return []
+    found = [p / ".env" for p in chain[: root + 1] if (p / ".env").is_file()]
+    # Exit code 1 means "not ignored". This includes a file that was already committed.
+    command = ["git", "-c", "core.fsmonitor=false", "check-ignore", "-q", ".env"]
+    return [p for p in found if subprocess.run(command, cwd=p.parent, capture_output=True).returncode == 1]
 
 
 def rename_all(plan: list[tuple[Path, Path]]) -> None:

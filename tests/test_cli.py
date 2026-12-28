@@ -63,7 +63,7 @@ def test_wrong_key_is_always_reported_even_for_one_letter_names(capsys, fast_key
 def test_hide_keeps_extension_and_leaves_subfolders_alone(folder):
     assert run("hide", folder, KEY) == 0
     after = tree(folder)
-    assert after[encrypt("report", KEY) + ".pdf"] == "report.pdf"
+    assert after[encrypt("report", KEY, b".pdf") + ".pdf"] == "report.pdf"
     assert after[encrypt(".gitignore", KEY)] == ".gitignore"
     assert "sub/inner.txt" in after
 
@@ -86,12 +86,12 @@ def test_hide_ext_hides_the_extension(folder):
 def test_dry_run_prints_but_changes_nothing(folder, capsys):
     before = tree(folder)
     assert run("hide", folder, KEY, "--dry-run") == 0
-    assert f"report.pdf → {encrypt('report', KEY)}.pdf" in capsys.readouterr().out
+    assert f"report.pdf → {encrypt('report', KEY, b'.pdf')}.pdf" in capsys.readouterr().out
     assert tree(folder) == before
 
 
 def test_existing_target_aborts_before_any_rename(folder, capsys):
-    (folder / (encrypt("report", KEY) + ".pdf")).write_text("precious", "utf-8")
+    (folder / (encrypt("report", KEY, b".pdf") + ".pdf")).write_text("precious", "utf-8")
     before = tree(folder)
     assert run("hide", folder, KEY) == 1
     assert "already exists" in capsys.readouterr().err
@@ -99,7 +99,7 @@ def test_existing_target_aborts_before_any_rename(folder, capsys):
 
 
 def test_two_files_with_the_same_target_abort(folder, capsys, monkeypatch):
-    monkeypatch.setattr(files, "encrypt", lambda name, key: "same")
+    monkeypatch.setattr(files, "encrypt", lambda name, *_: "same")
     before = tree(folder)
     assert run("hide", folder, KEY, "--hide-ext") == 1
     assert "collision" in capsys.readouterr().err
@@ -111,7 +111,7 @@ def test_targets_that_differ_only_by_case_never_overwrite(tmp_path, capsys, monk
         (tmp_path / name).write_text(name, "utf-8")
     if not (tmp_path / "ONE").exists():
         pytest.skip("this filesystem is case-sensitive, so the names do not collide")
-    monkeypatch.setattr(files, "encrypt", lambda name, key: "Token" if name == "one" else "tOKEN")
+    monkeypatch.setattr(files, "encrypt", lambda name, *_: "Token" if name == "one" else "tOKEN")
     assert run("hide", tmp_path, KEY) == 1
     assert "collision" in capsys.readouterr().err
     assert tree(tmp_path) == {"one": "one", "two": "two"}
@@ -171,6 +171,73 @@ def test_plot_writes_png(tmp_path):
     out = tmp_path / "wave.png"
     assert run("plot", encrypt("report.pdf", KEY), out) == 0
     assert out.read_bytes().startswith(b"\x89PNG")
+
+
+def test_same_stem_with_different_extensions_gets_unrelated_names(tmp_path):
+    for name in ("a.txt", "a.pdf"):
+        (tmp_path / name).touch()
+    assert run("hide", tmp_path, KEY) == 0
+    one, two = (p.stem for p in tmp_path.iterdir())
+    assert one != two
+
+
+def test_case_of_the_extension_does_not_matter(tmp_path):
+    (tmp_path / "photo.JPG").touch()
+    assert run("hide", tmp_path, KEY) == 0
+    (hidden,) = tmp_path.iterdir()
+    assert hidden.name == encrypt("photo", KEY, b".jpg") + ".JPG"
+    hidden.rename(hidden.with_suffix(".jpg"))
+    assert run("reveal", tmp_path, KEY) == 0
+    assert [p.name for p in tmp_path.iterdir()] == ["photo.jpg"]
+
+
+def test_a_different_extension_must_be_changed_back(tmp_path, capsys):
+    (tmp_path / "photo.jpg").touch()
+    assert run("hide", tmp_path, KEY) == 0
+    (hidden,) = tmp_path.iterdir()
+    changed = hidden.rename(hidden.with_suffix(".png"))
+    assert run("reveal", tmp_path, KEY) == 1
+    assert "extension was changed" in capsys.readouterr().err
+    changed.rename(hidden)
+    assert run("reveal", tmp_path, KEY) == 0
+    assert [p.name for p in tmp_path.iterdir()] == ["photo.jpg"]
+
+
+def test_dec_accepts_a_hidden_file_name_with_its_extension(capsys):
+    assert run("dec", encrypt("report", KEY, b".pdf") + ".pdf", KEY) == 0
+    assert capsys.readouterr().out.strip() == "report.pdf"
+
+
+def test_reveal_explains_names_hidden_by_older_versions(tmp_path, capsys):
+    (tmp_path / (encrypt("report", KEY) + ".pdf")).touch()  # v0.4.1 ignored the extension
+    before = tree(tmp_path)
+    for flags in ([], ["--skip-unknown"]):
+        assert run("reveal", tmp_path, KEY, *flags) == 1
+        assert "0.4.1" in capsys.readouterr().err
+        assert tree(tmp_path) == before
+
+
+def test_skip_unknown_reveals_the_rest_and_lists_what_it_left(folder, capsys):
+    assert run("hide", folder, KEY) == 0
+    normal = {"holiday photo.jpg", "my-holiday-pictures-2019.zip", "notes"}
+    for name in normal:
+        (folder / name).write_text(name, "utf-8")
+    capsys.readouterr()
+    assert run("reveal", folder, KEY) == 1
+    assert "--skip-unknown" in capsys.readouterr().err
+    assert run("reveal", folder, KEY, "--skip-unknown") == 0
+    listed = capsys.readouterr().out.split("left alone")[1]
+    assert all(name in listed for name in normal)
+    assert set(tree(folder)) == set(FILES) | normal | {"sub/inner.txt"}
+
+
+def test_skip_unknown_still_stops_at_a_wrong_key(folder, capsys):
+    assert run("hide", folder, KEY) == 0
+    (folder / "notes").touch()
+    before = tree(folder)
+    assert run("reveal", folder, "wrong", "--skip-unknown") == 1
+    assert "wrong key" in capsys.readouterr().err
+    assert tree(folder) == before
 
 
 @pytest.mark.parametrize("args", [(), ("tui",)])

@@ -2,6 +2,9 @@
 NOTES.md
 /wavenc.py
 
+# Secrets
+.env
+
 # Generated
 __pycache__/
 *.egg-info/

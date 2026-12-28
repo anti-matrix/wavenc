@@ -34,9 +34,19 @@ async def fill(app, pilot, **values):
         widget = app.query_one(f"#{wid}")
         widget.value = value
         await pilot.pause()
-        if wid == "key":  # prepared in the background
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+        if wid in ("key", "salt"):
+            await key_prepared(app, pilot)
+
+
+async def key_prepared(app, pilot):
+    """Wait for the background work, however busy the machine is. A real hang still fails."""
+    for _ in range(100):
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        if "Preparing" not in text(app, "token-out") + text(app, "name-out"):
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError("the key was never prepared")
 
 
 async def press(app, pilot, button):
@@ -74,9 +84,9 @@ async def test_encrypt_shows_token_and_wave_function(app, pilot, tmp_path, monke
 async def test_typing_a_key_never_freezes_the_screen(app, pilot, tmp_path, monkeypatch):
     first_seen, real = {}, core.master_key
 
-    def spy(key):
+    def spy(key, salt=b""):
         first_seen.setdefault(key, threading.current_thread())
-        return real(key)
+        return real(key, salt)
 
     monkeypatch.setattr(core, "master_key", spy)
     await fill(app, pilot, name="a.txt")
@@ -133,7 +143,7 @@ async def test_preview_then_apply_then_reveal(app, pilot, tmp_path, monkeypatch)
     assert "[b]report.pdf" in {str(table.get_row_at(i)[0]) for i in range(table.row_count)}
 
     await press(app, pilot, "apply")
-    hidden = {encrypt("[b]report", KEY) + ".pdf", encrypt("日本語", KEY) + ".txt"}
+    hidden = {encrypt("[b]report", KEY, b".pdf") + ".pdf", encrypt("日本語", KEY, b".txt") + ".txt"}
     assert {p.name for p in tmp_path.iterdir()} == hidden
     assert app.query_one("#apply", Button).disabled
 
@@ -146,7 +156,7 @@ async def test_preview_then_apply_then_reveal(app, pilot, tmp_path, monkeypatch)
 async def test_any_change_discards_the_preview(app, pilot, tmp_path, monkeypatch):
     (tmp_path / "a.txt").touch()
     await open_folder(app, pilot, tmp_path)
-    for change in ({"key": "k2"}, {"folder": str(tmp_path / ".")+"/"}, {"recursive": True}, {"hide-ext": True}):
+    for change in ({"key": "k2"}, {"salt": "ab" * 16}, {"folder": str(tmp_path / ".")+"/"}, {"recursive": True}, {"hide-ext": True}):
         await press(app, pilot, "preview-hide")
         assert not app.query_one("#apply", Button).disabled
         await fill(app, pilot, **change)
@@ -184,12 +194,12 @@ async def test_view_wave_uses_the_current_token_or_selected_row(app, pilot, tmp_
     await press(app, pilot, "preview-hide")
     app.query_one(DataTable).move_cursor(row=1)
     await press(app, pilot, "row-wave")
-    assert shown[1] == encrypt("two", KEY)
+    assert shown[1] == encrypt("two", KEY, b".txt")
     await press(app, pilot, "apply")
     await press(app, pilot, "preview-reveal")
     app.query_one(DataTable).move_cursor(row=0)
     await press(app, pilot, "row-wave")
-    assert shown[2] in {encrypt("one", KEY), encrypt("two", KEY)}
+    assert shown[2] in {encrypt("one", KEY, b".txt"), encrypt("two", KEY, b".txt")}
 
 
 @tui_test
@@ -236,3 +246,59 @@ async def test_everything_fits_in_an_80x24_terminal(app, pilot, tmp_path, monkey
             assert app.screen.region.contains_region(w.region), w
             assert w.region.height >= 3 or w.id == "status", w
     assert app.query_one(DataTable).region.height >= 5
+
+
+SALT = "ab" * 32
+
+
+@tui_test
+async def test_salt_field(app, pilot, tmp_path, monkeypatch):
+    field = app.query_one("#salt")
+    assert (field.value, field.placeholder) == ("", "default (shared)")
+    await fill(app, pilot, key=KEY, name="a.txt", salt=SALT)
+    token = encrypt("a.txt", KEY, salt=bytes.fromhex(SALT))
+    assert text(app, "token-out") == token
+    await fill(app, pilot, token=token)
+    assert text(app, "name-out") == "a.txt"
+    await fill(app, pilot, salt="")
+    assert text(app, "token-out") == encrypt("a.txt", KEY)
+
+
+@tui_test
+async def test_bad_salt_is_explained_and_blocks_everything(app, pilot, tmp_path, monkeypatch):
+    (tmp_path / "a.txt").touch()
+    await fill(app, pilot, name="a.txt")
+    await open_folder(app, pilot, tmp_path)
+    await fill(app, pilot, salt="abcd")
+    assert "16 bytes" in text(app, "token-out")
+    await press(app, pilot, "preview-hide")
+    assert "16 bytes" in status(app)
+    assert app.query_one("#apply", Button).disabled
+
+
+@tui_test
+async def test_folder_uses_the_salt(app, pilot, tmp_path, monkeypatch):
+    (tmp_path / "a.txt").touch()
+    await fill(app, pilot, salt=SALT)
+    await open_folder(app, pilot, tmp_path)
+    await press(app, pilot, "preview-hide")
+    await press(app, pilot, "apply")
+    assert (tmp_path / (encrypt("a", KEY, b".txt", bytes.fromhex(SALT)) + ".txt")).exists()
+
+
+def test_salt_field_is_prefilled_and_not_readable_on_screen():
+    async def go():
+        app = WavencApp(salt=SALT)
+        async with app.run_test(size=(80, 24)):
+            assert app.query_one("#salt").value == SALT
+            assert "abab" not in app.export_screenshot()
+
+    asyncio.run(go())
+
+
+@tui_test
+async def test_decrypt_accepts_a_hidden_file_name(app, pilot, tmp_path, monkeypatch):
+    token = encrypt("report", KEY, b".pdf")
+    await fill(app, pilot, key=KEY, token=token + ".pdf")
+    assert text(app, "name-out") == "report.pdf"
+    assert text(app, "decrypt-function") == plot.wave_function(token)

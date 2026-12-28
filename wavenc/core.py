@@ -24,24 +24,29 @@ import math
 import struct
 
 FINGERPRINT_BYTES = 8
+MIN_SALT_BYTES = 16
 MAX_BYTES = 87  # 87 + 8 = 95 samples -> 254-char token, under the 255-byte filename limit
 
 
-@functools.lru_cache(maxsize=8)  # slow once per key, not once per name
-def master_key(key: str) -> bytes:
+@functools.lru_cache(maxsize=8)  # slow once per key and salt, not once per name
+def master_key(key: str, salt: bytes = b"") -> bytes:
     """Turn the typed key into 32 bytes. Costs about 0.15 s and 32 MB per key tried.
 
-    The salt is the same for everyone because a token has no room for its own.
-    So guesses prepared in advance work against every user: short or common
-    keys stay weak. It also names the format, which keeps versions apart.
+    Without a salt of their own, all users share one, so guesses prepared in
+    advance work against every one of them. A private salt stops that, and also
+    has to be known, in full, before any key can be tried.
     """
-    return hashlib.scrypt(key.encode(), salt=b"wavenc v0.4", n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
+    if salt and len(salt) < MIN_SALT_BYTES:
+        raise ValueError(f"salt must be at least {MIN_SALT_BYTES} bytes")
+    full_salt = b"wavenc v0.5|" + salt if salt else b"wavenc v0.4"
+    return hashlib.scrypt(key.encode(), salt=full_salt, n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
 
 
 # Every keyed value is HMAC-SHA256(master, purpose + b"|" + data). Exact bytes, for
 # ports to other languages (tests/vectors.json has the intermediate values):
 #
 #   fingerprint         b"name|"    + the name in UTF-8                 first 8 bytes
+#     with a context    b"context|" + its length as 1 byte + context + the name
 #   keystream block k   b"stream|"  + fingerprint + k as 1 byte         blocks joined, first n bytes
 #   shuffle rank i      b"shuffle|" + fingerprint + i as 2 bytes, big-endian
 #   fingerprint phase i b"phase|"   + i as 2 bytes, big-endian          first 2 bytes, big-endian
@@ -54,8 +59,12 @@ def _hash(master: bytes, purpose: bytes, data: bytes) -> bytes:
     return hmac.digest(master, purpose + b"|" + data, hashlib.sha256)
 
 
-def _fingerprint(data: bytes, master: bytes) -> bytes:
-    return _hash(master, b"name", data)[:FINGERPRINT_BYTES]
+def _fingerprint(data: bytes, master: bytes, context: bytes = b"") -> bytes:
+    if not context:
+        return _hash(master, b"name", data)[:FINGERPRINT_BYTES]
+    if len(context) > 255:
+        raise ValueError("context must be at most 255 bytes")
+    return _hash(master, b"context", bytes([len(context)]) + context + data)[:FINGERPRINT_BYTES]
 
 
 def _keystream(master: bytes, fingerprint: bytes, n: int) -> bytes:
@@ -135,13 +144,26 @@ def _analyze(wave: list[float]) -> list[float]:
     ]
 
 
-def encrypt(name: str, key: str) -> str:
+def extension_context(extension: str) -> bytes:
+    """The context for a file whose extension stays readable, like ".jpg".
+
+    Only A-Z are lowered, because lowering other letters varies between languages.
+    So .JPG and .jpg give the same token.
+    """
+    return extension.encode("utf-8").lower()
+
+
+def encrypt(name: str, key: str, context: bytes = b"", salt: bytes = b"") -> str:
+    """context is anything the reader will also know, like the visible extension.
+
+    It is not stored: decrypt() needs the same context and salt.
+    """
     data = name.encode("utf-8")
     n = len(data)
     if not 0 < n <= MAX_BYTES:
         raise ValueError(f"name must be 1 to {MAX_BYTES} bytes in UTF-8, got {n}")
-    master = master_key(key)
-    fingerprint = _fingerprint(data, master)
+    master = master_key(key, salt)
+    fingerprint = _fingerprint(data, master, context)
     ks = _keystream(master, fingerprint, n)
     order = _permutation(master, fingerprint, n)
     body = [0] * n
@@ -182,16 +204,31 @@ def samples(token: str) -> list[float]:
     return [q / 2 for q in struct.unpack(f">{len(raw) // 2}h", raw)]
 
 
-def decrypt(token: str, key: str) -> str:
-    """Raises ValueError for a wrong key, a damaged token, or text that is not a token."""
+def looks_like_token(text: str) -> bool:
+    """Whether some key could have made this text. Needs no key, so it cannot tell which.
+
+    Length and alphabet alone would accept names like "my-holiday-pictures-2019".
+    But bytes only reach amplitude 128, or sqrt(2) * 128 ~ 181 after turning a pair,
+    while random text decodes to harmonics in the thousands.
+    """
     try:
-        data, fingerprint = _unscramble(samples(token), master_key(key))
+        wave = samples(text)
+    except ValueError:
+        return False
+    return 0 < len(wave) - FINGERPRINT_BYTES <= MAX_BYTES and max(map(abs, _analyze(wave))) < 182
+
+
+def decrypt(token: str, key: str, context: bytes = b"", salt: bytes = b"") -> str:
+    """Raises ValueError for a wrong key, context or salt, a damaged token, or text that is not a token."""
+    try:
+        master = master_key(key, salt)
+        data, fingerprint = _unscramble(samples(token), master)
         # A wrong key or a damaged token would need a matching fingerprint: a 1 in 2^64 chance.
-        if hmac.compare_digest(_fingerprint(data, master_key(key)), fingerprint):
+        if hmac.compare_digest(_fingerprint(data, master, context), fingerprint):
             return data.decode("utf-8")
     except ValueError:
         pass
-    raise ValueError(f"cannot decode {token!r}: wrong key, or not a wavenc token")
+    raise ValueError(f"cannot decode {token!r}: wrong key or salt, or not a wavenc token")
 
 
 def _unscramble(wave: list[float], master: bytes) -> tuple[bytes, bytes]:
