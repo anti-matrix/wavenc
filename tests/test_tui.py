@@ -1,11 +1,12 @@
 import asyncio
+import threading
 
 import pytest
 
 pytest.importorskip("textual")
 from textual.widgets import Button, DataTable, Static, TabbedContent
 
-from wavenc import plot
+from wavenc import core, plot
 from wavenc.core import encrypt
 from wavenc.tui import WavencApp
 
@@ -33,6 +34,9 @@ async def fill(app, pilot, **values):
         widget = app.query_one(f"#{wid}")
         widget.value = value
         await pilot.pause()
+        if wid == "key":  # prepared in the background
+            await app.workers.wait_for_complete()
+            await pilot.pause()
 
 
 async def press(app, pilot, button):
@@ -64,6 +68,26 @@ async def test_encrypt_shows_token_and_wave_function(app, pilot, tmp_path, monke
     assert text(app, "encrypt-function") == plot.wave_function(token)
     await fill(app, pilot, name="")
     assert text(app, "token-out") == text(app, "encrypt-function") == ""
+
+
+@tui_test
+async def test_typing_a_key_never_freezes_the_screen(app, pilot, tmp_path, monkeypatch):
+    first_seen, real = {}, core.master_key
+
+    def spy(key):
+        first_seen.setdefault(key, threading.current_thread())
+        return real(key)
+
+    monkeypatch.setattr(core, "master_key", spy)
+    await fill(app, pilot, name="a.txt")
+    app.query_one("#key").focus()
+    await pilot.press("a", "b", "c")
+    assert "Preparing" in text(app, "token-out")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    assert text(app, "token-out") == encrypt("a.txt", "abc")
+    assert list(first_seen) == ["abc"]  # half-typed keys are not worth the wait
+    assert first_seen["abc"] is not threading.main_thread()
 
 
 @tui_test

@@ -9,7 +9,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, Checkbox, DataTable, Footer, Input, Static, TabbedContent, TabPane
 
-from . import plot
+from . import core, plot
 from .core import decrypt, encrypt
 from .files import WavencError, hidden_name, plan_renames, rename_all, revealed_name
 
@@ -31,6 +31,7 @@ class WavencApp(App):
 
     def __init__(self):
         super().__init__()
+        self.ready_key = ""  # the key that is prepared and can be used without a pause
         self.token = ""  # result of the Encrypt tab, "" if there is none
         self.name_found = ""  # result of the Decrypt tab, "" if there is none
         self.plan: list[tuple[Path, Path]] = []
@@ -98,12 +99,30 @@ class WavencApp(App):
 
     # --- Encrypt and Decrypt tabs: results follow the typing ---
 
-    @on(Input.Changed, "#name, #key")
+    @on(Input.Changed, "#key")
+    def key_changed(self) -> None:
+        self.ready_key = ""
+        self.update_encrypt()
+        self.update_decrypt()
+        self.prepare_key(self.field("key"))
+
+    @work(group="key", exclusive=True)
+    async def prepare_key(self, key: str) -> None:
+        # Stretching a key is slow on purpose: wait for a pause in the typing,
+        # then do it off the main thread. core remembers the result.
+        if key:
+            await asyncio.sleep(0.25)
+            await asyncio.to_thread(core.master_key, key)
+            self.ready_key = key
+            self.update_encrypt()
+            self.update_decrypt()
+
+    @on(Input.Changed, "#name")
     def update_encrypt(self) -> None:
         self.token = self.convert(encrypt, self.field("name"), "#token-out")
         self.query_one("#encrypt-function", Static).update(plot.wave_function(self.token))
 
-    @on(Input.Changed, "#token, #key")
+    @on(Input.Changed, "#token")
     def update_decrypt(self) -> None:
         token = self.field("token").strip()
         self.name_found = self.convert(decrypt, token, "#name-out")
@@ -114,6 +133,9 @@ class WavencApp(App):
         key, result, problem = self.field("key"), "", ""
         if text and not key:
             problem = "Enter a key first."
+        elif text and key != self.ready_key:
+            self.query_one(output, Static).set_class(False, "error").update("Preparing the key...")
+            return ""
         elif text:
             try:
                 result = function(text, key)

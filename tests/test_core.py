@@ -1,3 +1,4 @@
+import hashlib
 import os
 import random
 import re
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from wavenc.core import _analyze, _fingerprint, _permutation, decrypt, encrypt, samples
+from wavenc.core import _analyze, _fingerprint, _permutation, decrypt, encrypt, master_key, samples
 
 ROOT = Path(__file__).parent.parent
 KEY = "chave123"
@@ -40,7 +41,7 @@ def test_round_trip(name):
 
 
 @pytest.mark.parametrize("batch", range(4))  # 4 x 750 = 3,000; batches can run in parallel
-def test_random_round_trips(batch):
+def test_random_round_trips(batch, fast_keys):
     rng = random.Random(f"2026-{batch}")
     for _ in range(750):
         name = random_name(rng, rng.randint(1, 87))
@@ -66,10 +67,10 @@ def test_bad_length_is_rejected(name):
 
 
 @pytest.mark.parametrize("name, token", [
-    ("a", "AJj-7P7Y__v-7ACA_p8AGgK3"),
-    ("relatório final.pdf", "_9D_Hv_uA1_8J_46_3EB2_tC__IBzv2C_uf_o_2pAMn8XwBl_rsBDQLO_sD9gvxX_lYA0AGyAL8"),
+    ("a", "_7j_ywAzATr_WAAzAPgDnQFd"),
+    ("relatório final.pdf", "AKMAvQFT_4gB2_y9AAYDlAKPACYAYQCj_O_8PAFZ_fEAnv4k_N4CPQBzAs79WAE8_tsCeAEm_fI"),
 ])
-def test_v02_format_is_frozen(name, token):
+def test_v03_format_is_frozen(name, token):
     """If this fails, existing hidden files can no longer be revealed: that needs a new version."""
     assert encrypt(name, "chave123") == token
 
@@ -111,7 +112,8 @@ def test_subtracting_two_tokens_does_not_cancel_the_key():
 
 def test_shuffle_depends_on_the_name_not_only_its_length():
     """In v0.1 it depended only on key and length."""
-    orders = {tuple(_permutation(KEY, _fingerprint(f"IMG_{n}".encode(), KEY), 8)) for n in range(100)}
+    master = master_key(KEY)
+    orders = {tuple(_permutation(master, _fingerprint(f"IMG_{n}".encode(), master), 8)) for n in range(100)}
     assert len(orders) > 90
 
 
@@ -125,7 +127,7 @@ def test_text_that_is_not_a_token_is_rejected(token):
     assert_rejected(token, KEY)
 
 
-def test_wrong_key_is_rejected():
+def test_wrong_key_is_rejected(fast_keys):
     """One-letter names are the hard case: most garbage bytes are valid text."""
     for name in ("a", "relatório final.pdf"):
         token = encrypt(name, KEY)
@@ -147,3 +149,27 @@ def test_any_changed_character_is_rejected():
 def test_samples_of_malformed_text_is_a_value_error(token):
     with pytest.raises(ValueError):
         samples(token)
+
+
+def test_guessing_a_key_is_slow():
+    """Each guess costs one scrypt run: about 0.15 s and 32 MB, instead of a microsecond."""
+    expected = hashlib.scrypt(b"chave123", salt=b"wavenc v0.3", n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
+    assert master_key("chave123") == expected
+
+
+def test_the_slow_step_runs_once_per_key(monkeypatch):
+    runs, real = [], hashlib.scrypt
+    monkeypatch.setattr(hashlib, "scrypt", lambda *a, **k: runs.append(1) or real(*a, **k))
+    for n in range(20):
+        name = f"IMG_{n}"
+        assert decrypt(encrypt(name, "a key no other test uses"), "a key no other test uses") == name
+    assert len(runs) == 1
+
+
+def test_v02_tokens_are_rejected_not_misread():
+    assert_rejected("AJj-7P7Y__v-7ACA_p8AGgK3", "chave123")
+
+
+@pytest.mark.parametrize("key", ["", "clé 🔑", "k" * 1000])
+def test_any_text_works_as_a_key(key):
+    assert decrypt(encrypt("relatório.pdf", key), key) == "relatório.pdf"

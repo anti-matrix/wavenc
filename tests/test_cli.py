@@ -46,7 +46,7 @@ def test_bad_input_is_an_error_message_not_a_traceback(args, capsys):
     assert "error" in capsys.readouterr().err
 
 
-def test_wrong_key_is_always_reported_even_for_one_letter_names(capsys):
+def test_wrong_key_is_always_reported_even_for_one_letter_names(capsys, fast_keys):
     token = encrypt("a", KEY)
     for n in range(500):
         assert run("dec", token, f"wrong{n}") == 1

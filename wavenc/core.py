@@ -9,8 +9,12 @@ amplitudes, and the token is the string's shape sampled at L points:
 
 The shifts and the shuffle come from the key AND the fingerprint, so every
 name gets its own. Same name + same key still gives the same token.
+
+The key is first stretched with scrypt, which is slow on purpose, to make
+guessing it expensive.
 """
 import base64
+import functools
 import hashlib
 import hmac
 import math
@@ -21,27 +25,38 @@ FINGERPRINT_BYTES = 8
 MAX_BYTES = 87  # 87 + 8 = 95 samples -> 254-char token, under the 255-byte filename limit
 
 
-def _hash(key: str, purpose: bytes, data: bytes) -> bytes:
-    return hmac.digest(key.encode(), purpose + b"|" + data, hashlib.sha256)
+@functools.lru_cache(maxsize=8)  # slow once per key, not once per name
+def master_key(key: str) -> bytes:
+    """Turn the typed key into 32 bytes. Costs about 0.15 s and 32 MB per key tried.
+
+    The salt is the same for everyone because a token has no room for its own.
+    So guesses prepared in advance work against every user: short or common
+    keys stay weak. It also names the format, which keeps versions apart.
+    """
+    return hashlib.scrypt(key.encode(), salt=b"wavenc v0.3", n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
 
 
-def _fingerprint(data: bytes, key: str) -> bytes:
-    return _hash(key, b"name", data)[:FINGERPRINT_BYTES]
+def _hash(master: bytes, purpose: bytes, data: bytes) -> bytes:
+    return hmac.digest(master, purpose + b"|" + data, hashlib.sha256)
 
 
-def _keystream(key: str, fingerprint: bytes, n: int) -> bytes:
+def _fingerprint(data: bytes, master: bytes) -> bytes:
+    return _hash(master, b"name", data)[:FINGERPRINT_BYTES]
+
+
+def _keystream(master: bytes, fingerprint: bytes, n: int) -> bytes:
     out = b""
     counter = 0
     while len(out) < n:
-        out += _hash(key, b"stream", fingerprint + bytes([counter]))
+        out += _hash(master, b"stream", fingerprint + bytes([counter]))
         counter += 1
     return out[:n]
 
 
-def _permutation(key: str, fingerprint: bytes, n: int) -> list[int]:
+def _permutation(master: bytes, fingerprint: bytes, n: int) -> list[int]:
     """Byte i of the name goes to slot order[i], which is harmonic 8 + order[i] + 1."""
     order = list(range(n))
-    random.Random(_hash(key, b"shuffle", fingerprint)).shuffle(order)
+    random.Random(_hash(master, b"shuffle", fingerprint)).shuffle(order)
     return order
 
 
@@ -81,9 +96,10 @@ def encrypt(name: str, key: str) -> str:
     n = len(data)
     if not 0 < n <= MAX_BYTES:
         raise ValueError(f"name must be 1 to {MAX_BYTES} bytes in UTF-8, got {n}")
-    fingerprint = _fingerprint(data, key)
-    ks = _keystream(key, fingerprint, n)
-    order = _permutation(key, fingerprint, n)
+    master = master_key(key)
+    fingerprint = _fingerprint(data, master)
+    ks = _keystream(master, fingerprint, n)
+    order = _permutation(master, fingerprint, n)
     body = [0] * n
     for i, byte in enumerate(data):
         body[order[i]] = (byte + ks[i]) % 256  # shift on the 256-step circle
@@ -112,8 +128,9 @@ def _unscramble(token: str, key: str) -> str:
     stored = [round(a) + 128 for a in _analyze(samples(token))]
     fingerprint, body = bytes(stored[:FINGERPRINT_BYTES]), stored[FINGERPRINT_BYTES:]
     n = len(body)
-    ks = _keystream(key, fingerprint, n)
-    order = _permutation(key, fingerprint, n)
+    master = master_key(key)
+    ks = _keystream(master, fingerprint, n)
+    order = _permutation(master, fingerprint, n)
     return bytes((body[order[i]] - ks[i]) % 256 for i in range(n)).decode("utf-8")
 
 
